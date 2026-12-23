@@ -20,6 +20,8 @@
 #define PIPE_NAME       L"\\\\.\\pipe\\NotifyHookInjectorPipe"
 #define MUTEX_NAME      L"Local\\NotifyHookInjectorMutex"
 #define PIPE_BUF_SIZE   4096
+#define DEFAULT_REGISTER_TIMEOUT_MS 30000
+#define MAX_COUNTED_TIMEOUT_LEASES 4096
 
 // ============================================================
 // 导出函数类型
@@ -52,6 +54,39 @@ static HANDLE g_hExplorerWatchThread = NULL;
 
 static CriticalSection g_hookLock;
 static bool g_hookLockInit = false;
+
+// Timed registrations (millisecond lease timers, XP-compatible waitable timer + worker thread)
+struct CountedTimeoutLease
+{
+	unsigned long long Id;
+	DWORD DeadlineTick;
+	DWORD TimeoutMs;
+	bool UnExit;
+	bool UnRefExit;
+};
+
+static bool g_plainTimeoutActive = false;
+static DWORD g_plainTimeoutDeadline = 0;
+static DWORD g_plainTimeoutMs = 0;
+static bool g_plainTimeoutUnExit = false;
+static bool g_plainTimeoutUnRefExit = false;
+static std::vector<CountedTimeoutLease> g_countedTimeoutLeases;
+static unsigned long long g_nextTimeoutLeaseId = 0;
+static HANDLE g_hTimeoutTimer = NULL;
+static HANDLE g_hTimeoutWake = NULL;
+static HANDLE g_hTimeoutThread = NULL;
+
+struct RegisterTimeoutRequest
+{
+	DWORD TimeoutMs;
+	bool AddRef;
+	bool UnExit;
+	bool UnRefExit;
+};
+
+static void WakeTimeoutScheduler ();
+static void CancelAllTimedRegistrationsLocked ();
+static std::wstring TimeoutExitModeName (bool unExit, bool unRefExit);
 
 // ============================================================
 // 输出辅助
@@ -288,6 +323,8 @@ static std::wstring CommandUnregister ()
 	{
 		g_hookState = false;
 		g_hookRefCount = 0;
+		CancelAllTimedRegistrationsLocked ();
+		WakeTimeoutScheduler ();
 		return L"Hook unregistered successfully. HRESULT=0x" + ToHex (hr);
 	}
 	return L"Failed to unregister hook. HRESULT=0x" + ToHex (hr);
@@ -326,6 +363,8 @@ static std::wstring CommandUnregisterCounted ()
 			g_pfnUninstallHook ();
 			g_hookState = false;
 		}
+		CancelAllTimedRegistrationsLocked ();
+		WakeTimeoutScheduler ();
 		return L"Hook ref count is already 0; nothing to unregister";
 	}
 
@@ -343,6 +382,8 @@ static std::wstring CommandUnregisterCounted ()
 			}
 		}
 		g_hookState = false;
+		CancelAllTimedRegistrationsLocked ();
+		WakeTimeoutScheduler ();
 		return L"Hook ref count reached 0; hook unregistered";
 	}
 
@@ -366,6 +407,22 @@ static std::wstring CommandShow ()
 		ss << L"Hook state: DLL NOT LOADED" << L"\r\n";
 		ss << L"Hook ref count: " << g_hookRefCount;
 	}
+	DWORD now = GetTickCount ();
+	if (g_plainTimeoutActive)
+	{
+		LONG remaining = (LONG)(g_plainTimeoutDeadline - now);
+		if (remaining < 0) remaining = 0;
+		ss << L"\r\nTimed plain registration: ACTIVE timeout_ms=" << g_plainTimeoutMs << L" remaining_ms=" << remaining << L" exit_mode=" << TimeoutExitModeName (g_plainTimeoutUnExit, g_plainTimeoutUnRefExit);
+	}
+	else ss << L"\r\nTimed plain registration: INACTIVE";
+	ss << L"\r\nTimed counted leases: " << g_countedTimeoutLeases.size ();
+	for (size_t i = 0; i < g_countedTimeoutLeases.size (); ++ i)
+	{
+		const CountedTimeoutLease &lease = g_countedTimeoutLeases [i];
+		LONG remaining = (LONG)(lease.DeadlineTick - now);
+		if (remaining < 0) remaining = 0;
+		ss << L"\r\n  lease_id=" << lease.Id << L" timeout_ms=" << lease.TimeoutMs << L" remaining_ms=" << remaining << L" exit_mode=" << TimeoutExitModeName (lease.UnExit, lease.UnRefExit);
+	}
 	return ss.str ();
 }
 
@@ -385,6 +442,15 @@ static std::wstring CommandHelp ()
 		L"  quiet                 - Disable output (differentiated)\r\n"
 		L"  verbose               - Enable output (default, differentiated)\r\n"
 		L"  exit                  - Shut down the primary instance (aliases: quit, shutdown)\r\n"
+		L"\r\n"
+		L"Timed registration (CLI or pipe text command; timeout in milliseconds, default 30000):\r\n"
+		L"  register-timeout [<ms>] [-add-ref] [-un-exit | -un-ref-exit]\r\n"
+		L"    plain: renewed by each new plain request; expiry force-unregisters.\r\n"
+		L"    -add-ref: adds one counted lease; its expiry decrements by one.\r\n"
+		L"    -un-exit: on expiry shut down regardless of other references.\r\n"
+		L"    -un-ref-exit: on counted expiry shut down only if the count became zero and unregistered.\r\n"
+		L"    -un-exit has priority if both exit flags are supplied.\r\n"
+		L"  Pipe replies for timed commands start with TIMED_OK or TIMED_ERR key=value tokens.\r\n"
 		L"\r\n"
 		L"No argument:  Become primary instance if none exists, otherwise query state.";
 }
@@ -452,6 +518,236 @@ static std::wstring CommandUnregisterCountedExit ()
 // ============================================================
 // 命令归一化与分发
 // ============================================================
+// ============================================================
+// Timed registration scheduler (Windows XP compatible)
+// ============================================================
+static bool TimeDeadlineReached (DWORD now, DWORD deadline)
+{
+	return (LONG)(now - deadline) >= 0;
+}
+
+static void WakeTimeoutScheduler ()
+{
+	if (g_hTimeoutWake) SetEvent (g_hTimeoutWake);
+}
+
+static void CancelAllTimedRegistrationsLocked ()
+{
+	g_plainTimeoutActive = false;
+	g_plainTimeoutDeadline = 0;
+	g_plainTimeoutMs = 0;
+	g_plainTimeoutUnExit = false;
+	g_plainTimeoutUnRefExit = false;
+	g_countedTimeoutLeases.clear ();
+}
+
+static bool ProcessExpiredTimeoutsLocked (DWORD now, std::vector<std::wstring> &messages, bool &exitRequested)
+{
+	// Plain timed registration: each renewal resets this single deadline.
+	if (g_plainTimeoutActive && TimeDeadlineReached (now, g_plainTimeoutDeadline))
+	{
+		DWORD expiredMs = g_plainTimeoutMs;
+		bool unExit = g_plainTimeoutUnExit;
+		g_plainTimeoutActive = false;
+		g_plainTimeoutDeadline = 0;
+		g_plainTimeoutMs = 0;
+		g_plainTimeoutUnExit = false;
+		g_plainTimeoutUnRefExit = false;
+		// Default plain timeout is the existing forced unregister, which also owns all counted refs.
+		g_countedTimeoutLeases.clear ();
+
+		if (unExit)
+		{
+			g_hookRefCount = 0;
+			messages.push_back (L"Timed registration expired after " + std::to_wstring (expiredMs) + L" ms; shutting down (-un-exit).");
+			exitRequested = true;
+			return true;
+		}
+
+		std::wstring msg = L"Timed registration expired after " + std::to_wstring (expiredMs) + L" ms; ";
+		if (g_hDll && g_pfnHookExists && g_pfnHookExists ())
+		{
+			HRESULT hr = g_pfnUninstallHook ();
+			if (SUCCEEDED (hr))
+			{
+				g_hookState = false;
+				g_hookRefCount = 0;
+				msg += L"hook unregistered. HRESULT=0x" + ToHex (hr);
+			}
+			else
+			{
+				msg += L"failed to unregister hook. HRESULT=0x" + ToHex (hr);
+			}
+		}
+		else
+		{
+			g_hookState = false;
+			g_hookRefCount = 0;
+			msg += L"hook is not registered.";
+		}
+		messages.push_back (msg);
+	}
+
+	// Counted leases are independent: each request owns one reference and one expiry.
+	std::vector<CountedTimeoutLease> expired;
+	std::vector<CountedTimeoutLease> remaining;
+	for (size_t i = 0; i < g_countedTimeoutLeases.size (); ++ i)
+	{
+		const CountedTimeoutLease &lease = g_countedTimeoutLeases [i];
+		if (TimeDeadlineReached (now, lease.DeadlineTick)) expired.push_back (lease);
+		else remaining.push_back (lease);
+	}
+	if (!expired.empty ()) g_countedTimeoutLeases.swap (remaining);
+
+	for (size_t i = 0; i < expired.size (); ++ i)
+	{
+		const CountedTimeoutLease &lease = expired [i];
+		bool unregistered = false;
+		std::wstring msg = L"Timed counted lease expired. LeaseId=" + std::to_wstring (lease.Id) +
+			L" TimeoutMs=" + std::to_wstring (lease.TimeoutMs);
+
+		if (g_hookRefCount > 0) -- g_hookRefCount;
+		// A still-active plain timed registration owns the baseline reference.
+		if (g_plainTimeoutActive && g_hookRefCount <= 0) g_hookRefCount = 1;
+
+		if (g_hookRefCount == 0)
+		{
+			if (g_hDll && g_pfnHookExists && g_pfnHookExists ())
+			{
+				HRESULT hr = g_pfnUninstallHook ();
+				if (SUCCEEDED (hr))
+				{
+					g_hookState = false;
+					unregistered = true;
+					msg += L"; RefCount=0; hook unregistered. HRESULT=0x" + ToHex (hr);
+				}
+				else
+				{
+					++ g_hookRefCount; // preserve ownership if uninstall failed
+					msg += L"; failed to unregister hook. HRESULT=0x" + ToHex (hr);
+				}
+			}
+			else
+			{
+				g_hookState = false;
+				unregistered = true;
+				msg += L"; RefCount=0; hook is not registered.";
+			}
+		}
+		else
+		{
+			msg += L"; RefCount=" + std::to_wstring (g_hookRefCount) + L"; hook remains registered.";
+		}
+
+		// -un-exit has priority over -un-ref-exit.
+		bool shouldExit = lease.UnExit || (lease.UnRefExit && unregistered);
+		if (shouldExit)
+		{
+			if (lease.UnExit) msg += L" Shutting down (-un-exit).";
+			else msg += L" Shutting down (-un-ref-exit: ref count reached zero).";
+			exitRequested = true;
+		}
+		messages.push_back (msg);
+		if (exitRequested) break;
+	}
+	return exitRequested;
+}
+
+static bool GetNextTimeoutDelayLocked (DWORD now, DWORD &delayMs)
+{
+	bool found = false;
+	LONG best = 0;
+	if (g_plainTimeoutActive)
+	{
+		LONG rem = (LONG)(g_plainTimeoutDeadline - now);
+		if (rem < 0) rem = 0;
+		best = rem;
+		found = true;
+	}
+	for (size_t i = 0; i < g_countedTimeoutLeases.size (); ++ i)
+	{
+		LONG rem = (LONG)(g_countedTimeoutLeases [i].DeadlineTick - now);
+		if (rem < 0) rem = 0;
+		if (!found || rem < best) { best = rem; found = true; }
+	}
+	if (found) delayMs = (DWORD)best;
+	return found;
+}
+
+static DWORD WINAPI TimeoutSchedulerThread (LPVOID)
+{
+	for (;;)
+	{
+		if (WaitForSingleObject (g_hStopEvent, 0) == WAIT_OBJECT_0) break;
+
+		std::vector<std::wstring> messages;
+		bool exitRequested = false;
+		bool hasDeadline = false;
+		DWORD waitMs = 0;
+		{
+			CreateScopedLock (g_hookLock);
+			DWORD now = GetTickCount ();
+			ProcessExpiredTimeoutsLocked (now, messages, exitRequested);
+			if (!exitRequested) hasDeadline = GetNextTimeoutDelayLocked (now, waitMs);
+		}
+		for (size_t i = 0; i < messages.size (); ++ i) Output (messages [i]);
+
+		if (exitRequested)
+		{
+			if (g_hStopEvent) SetEvent (g_hStopEvent);
+			break;
+		}
+
+		HANDLE handles [3] = { g_hStopEvent, g_hTimeoutWake, g_hTimeoutTimer };
+		DWORD count = hasDeadline ? 3 : 2;
+		if (hasDeadline)
+		{
+			// Relative due time is negative in 100 ns units. Minimum one millisecond.
+			LARGE_INTEGER due;
+			LONGLONG ms = waitMs < 1 ? 1 : (LONGLONG)waitMs;
+			due.QuadPart = -(ms * 10000LL);
+			if (!SetWaitableTimer (g_hTimeoutTimer, &due, 0, NULL, NULL, FALSE))
+				Sleep (10);
+		}
+		DWORD wr = WaitForMultipleObjects (count, handles, FALSE, INFINITE);
+		if (wr == WAIT_OBJECT_0 || wr == WAIT_FAILED) break;
+		// Wake event -> recompute deadlines. Timer -> loop and expire.
+	}
+	return 0;
+}
+
+static bool StartTimeoutScheduler ()
+{
+	g_hTimeoutTimer = CreateWaitableTimerW (NULL, FALSE, NULL);
+	g_hTimeoutWake = CreateEventW (NULL, FALSE, FALSE, NULL);
+	if (!g_hTimeoutTimer || !g_hTimeoutWake)
+	{
+		if (g_hTimeoutTimer) { CloseHandle (g_hTimeoutTimer); g_hTimeoutTimer = NULL; }
+		if (g_hTimeoutWake) { CloseHandle (g_hTimeoutWake); g_hTimeoutWake = NULL; }
+		return false;
+	}
+	g_hTimeoutThread = CreateThread (NULL, 0, TimeoutSchedulerThread, NULL, 0, NULL);
+	if (!g_hTimeoutThread)
+	{
+		CloseHandle (g_hTimeoutTimer); g_hTimeoutTimer = NULL;
+		CloseHandle (g_hTimeoutWake); g_hTimeoutWake = NULL;
+		return false;
+	}
+	return true;
+}
+
+static void CleanupTimeoutScheduler ()
+{
+	if (g_hTimeoutThread)
+	{
+		WaitForSingleObject (g_hTimeoutThread, 3000);
+		CloseHandle (g_hTimeoutThread);
+		g_hTimeoutThread = NULL;
+	}
+	if (g_hTimeoutTimer) { CloseHandle (g_hTimeoutTimer); g_hTimeoutTimer = NULL; }
+	if (g_hTimeoutWake) { CloseHandle (g_hTimeoutWake); g_hTimeoutWake = NULL; }
+}
+
 static std::wstring NormalizeCommand (const std::wstring &arg)
 {
 	std::wstring s = arg;
@@ -464,9 +760,117 @@ static std::wstring NormalizeCommand (const std::wstring &arg)
 	return s;
 }
 
+static std::vector<std::wstring> SplitTimeoutTokens (const std::wstring &text)
+{
+	std::vector<std::wstring> tokens;
+	std::wstring cur;
+	for (size_t i = 0; i < text.size (); ++ i)
+	{
+		wchar_t c = text [i];
+		if (iswspace (c))
+		{
+			if (!cur.empty ()) { tokens.push_back (cur); cur.clear (); }
+		}
+		else cur.push_back ((wchar_t)towlower (c));
+	}
+	if (!cur.empty ()) tokens.push_back (cur);
+	return tokens;
+}
+
+static bool ParseTimeoutMs (const std::wstring &token, DWORD &timeoutMs)
+{
+	if (token.empty () || token.size () > 10) return false;
+	unsigned long long value = 0;
+	for (size_t i = 0; i < token.size (); ++ i)
+	{
+		wchar_t c = token [i];
+		if (c < L'0' || c > L'9') return false;
+		value = value * 10 + (unsigned long long)(c - L'0');
+	}
+	if (value < 1 || value > 0x7FFFFFFFULL) return false;
+	timeoutMs = (DWORD)value;
+	return true;
+}
+
+static std::wstring TimeoutExitModeName (bool unExit, bool unRefExit)
+{
+	if (unExit) return L"un-exit";
+	if (unRefExit) return L"un-ref-exit";
+	return L"none";
+}
+
+static std::wstring CommandRegisterTimeout (const std::wstring &normalizedCmd)
+{
+	std::vector<std::wstring> tokens = SplitTimeoutTokens (normalizedCmd);
+	RegisterTimeoutRequest req;
+	req.TimeoutMs = DEFAULT_REGISTER_TIMEOUT_MS;
+	req.AddRef = false;
+	req.UnExit = false;
+	req.UnRefExit = false;
+	bool haveTimeout = false;
+	for (size_t i = 1; i < tokens.size (); ++ i)
+	{
+		std::wstring token = tokens [i];
+		bool prefixed = !token.empty () && (token [0] == L'-' || token [0] == L'/');
+		std::wstring option = prefixed ? token.substr (1) : token;
+		if (option == L"add-ref") { req.AddRef = true; continue; }
+		if (option == L"un-exit") { req.UnExit = true; continue; }
+		if (option == L"un-ref-exit") { req.UnRefExit = true; continue; }
+		if (prefixed) return L"TIMED_ERR code=invalid_argument value=" + token;
+		DWORD parsed = 0;
+		if (!haveTimeout && ParseTimeoutMs (token, parsed)) { req.TimeoutMs = parsed; haveTimeout = true; continue; }
+		return L"TIMED_ERR code=invalid_argument value=" + token;
+	}
+
+	CreateScopedLock (g_hookLock);
+	if (req.AddRef && g_countedTimeoutLeases.size () >= MAX_COUNTED_TIMEOUT_LEASES)
+		return L"TIMED_ERR code=too_many_leases";
+	if (!LoadHookDll ()) return L"TIMED_ERR code=load_failed";
+	if (!g_pfnIsHookAlive || !g_pfnIsHookAlive ())
+	{
+		HRESULT hr = g_pfnInstallHook ();
+		if (FAILED (hr)) return L"TIMED_ERR code=register_failed hresult=0x" + ToHex (hr);
+		g_hookState = true;
+	}
+
+	DWORD now = GetTickCount ();
+	std::wstringstream ss;
+	if (req.AddRef)
+	{
+		++ g_hookRefCount;
+		CountedTimeoutLease lease;
+		lease.Id = ++ g_nextTimeoutLeaseId;
+		lease.TimeoutMs = req.TimeoutMs;
+		lease.DeadlineTick = now + req.TimeoutMs;
+		lease.UnExit = req.UnExit;
+		lease.UnRefExit = req.UnRefExit;
+		g_countedTimeoutLeases.push_back (lease);
+		ss << L"TIMED_OK mode=counted action=add-ref timeout_ms=" << req.TimeoutMs
+			<< L" ref_count=" << g_hookRefCount << L" active_refs=" << g_countedTimeoutLeases.size ()
+			<< L" lease_id=" << lease.Id << L" exit_mode=" << TimeoutExitModeName (req.UnExit, req.UnRefExit);
+	}
+	else
+	{
+		bool renewed = g_plainTimeoutActive;
+		if (g_hookRefCount <= 0) g_hookRefCount = 1;
+		g_plainTimeoutActive = true;
+		g_plainTimeoutMs = req.TimeoutMs;
+		g_plainTimeoutDeadline = now + req.TimeoutMs;
+		g_plainTimeoutUnExit = req.UnExit;
+		g_plainTimeoutUnRefExit = req.UnRefExit;
+		ss << L"TIMED_OK mode=plain action=" << (renewed ? L"renew" : L"start") << L" timeout_ms=" << req.TimeoutMs
+			<< L" ref_count=" << g_hookRefCount << L" active_refs=" << g_countedTimeoutLeases.size ()
+			<< L" exit_mode=" << TimeoutExitModeName (req.UnExit, req.UnRefExit);
+	}
+	WakeTimeoutScheduler ();
+	return ss.str ();
+}
+
 static std::wstring ProcessCommand (const std::wstring &rawCmd)
 {
 	std::wstring cmd = NormalizeCommand (rawCmd);
+	if (cmd.size () >= 16 && cmd.compare (0, 16, L"register-timeout") == 0 && (cmd.size () == 16 || iswspace (cmd [16])))
+		return CommandRegisterTimeout (cmd);
 	if (cmd == L"register" || cmd == L"reg")                     return CommandRegister ();
 	if (cmd == L"unregister" || cmd == L"unreg")                   return CommandUnregister ();
 	if (cmd == L"unregister-exit" 
@@ -712,6 +1116,11 @@ static int RunAsPrimary (const std::vector<std::wstring> &commands)
 
 	// 启动管道服务器线程
 	g_hStopEvent = CreateEventW (NULL, TRUE, FALSE, NULL);
+	if (!StartTimeoutScheduler ())
+	{
+		OutputError (L"Failed to start timeout scheduler");
+		return 1;
+	}
 	g_hServerThread = CreateThread (NULL, 0, PipeServerThread, NULL, 0, NULL);
 	if (!g_hServerThread)
 	{
@@ -748,6 +1157,8 @@ static int RunAsPrimary (const std::vector<std::wstring> &commands)
 	WaitForSingleObject (g_hStopEvent, INFINITE);
 
 	Output (L"Shutting down...");
+
+	CleanupTimeoutScheduler ();
 
 	if (g_hExplorerWatchThread)
 	{
@@ -843,8 +1254,61 @@ int wmain (int argc, wchar_t **argv)
 		if (arg [0] != L'/' && arg [0] != L'-') continue;
 
 		std::wstring norm = NormalizeCommand (arg);
-		if (!norm.empty ())
-			commands.push_back (norm);
+		if (norm.empty ()) continue;
+
+		if (norm == L"register-timeout")
+		{
+			DWORD timeoutMs = DEFAULT_REGISTER_TIMEOUT_MS;
+			bool timeoutValid = true;
+			bool addRef = false;
+			bool unExit = false;
+			bool unRefExit = false;
+
+			// Optional first non-option operand is the timeout in milliseconds.
+			if (i + 1 < argc)
+			{
+				std::wstring candidate = argv [i + 1];
+				bool negativeDigits = candidate.size () > 1 && candidate [0] == L'-';
+				if (negativeDigits) for (size_t d = 1; d < candidate.size (); ++ d) if (candidate [d] < L'0' || candidate [d] > L'9') { negativeDigits = false; break; }
+				if (!candidate.empty () && ((candidate [0] != L'-' && candidate [0] != L'/') || negativeDigits))
+				{
+					++ i;
+					if (!ParseTimeoutMs (candidate, timeoutMs))
+					{
+						timeoutMs = 0;
+						timeoutValid = false;
+					}
+				}
+			}
+
+			// Modifiers may follow in any order. Unknown options are handled by the normal parser.
+			while (i + 1 < argc)
+			{
+				std::wstring next = argv [i + 1];
+				if (next.empty ()) { ++ i; continue; }
+				if (next [0] != L'-' && next [0] != L'/') break;
+				std::wstring option = NormalizeCommand (next);
+				if (option == L"add-ref") { addRef = true; ++ i; continue; }
+				if (option == L"un-exit") { unExit = true; ++ i; continue; }
+				if (option == L"un-ref-exit") { unRefExit = true; ++ i; continue; }
+				break;
+			}
+
+			std::wstringstream wire;
+			wire << L"register-timeout";
+			if (!timeoutValid) wire << L" invalid-timeout";
+			else
+			{
+				wire << L" " << timeoutMs;
+				if (addRef) wire << L" add-ref";
+				if (unExit) wire << L" un-exit";
+				if (unRefExit) wire << L" un-ref-exit";
+			}
+			commands.push_back (wire.str ());
+			continue;
+		}
+
+		commands.push_back (norm);
 	}
 
 	g_hMutex = CreateMutexW (NULL, FALSE, MUTEX_NAME);
