@@ -1,0 +1,289 @@
+name: Build Native Notification Server
+
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - "**"
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+    inputs:
+      build_ia64:
+        description: "Also build IA64 and publish NotificationServer.7z (requires self-hosted runner)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-hosted:
+    name: ${{ matrix.arch }} Release
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            platform: Win32
+            folder: x86
+            toolset: v140_xp
+            sdk: ""
+            machine: "014C"
+          - arch: x64
+            platform: x64
+            folder: x64
+            toolset: v140_xp
+            sdk: ""
+            machine: "8664"
+          - arch: ARM
+            platform: ARM
+            folder: ARM
+            toolset: v140
+            sdk: ""
+            machine: "01C4"
+          - arch: ARM64
+            platform: ARM64
+            folder: ARM64
+            toolset: v143
+            sdk: auto
+            machine: "AA64"
+    env:
+      ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.platform }}
+      FOLDER: ${{ matrix.folder }}
+      TOOLSET: ${{ matrix.toolset }}
+      SDK_MODE: ${{ matrix.sdk }}
+      EXPECTED_MACHINE: ${{ matrix.machine }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Locate MSBuild and target SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pfx86 = [Environment]::GetFolderPath("ProgramFilesX86")
+          $vswhere = Join-Path $pfx86 "Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found" }
+          $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" | Select-Object -First 1
+          if (-not $msbuild) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
+            if ($vsPath) { $msbuild = Join-Path $vsPath "MSBuild\Current\Bin\MSBuild.exe" }
+          }
+          if (-not $msbuild -or -not (Test-Path $msbuild)) { throw "MSBuild not found" }
+          "MSBUILD=$msbuild" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "MSBuild: $msbuild"
+          $sdk = ""
+          if ($env:SDK_MODE -eq "auto") {
+            $sdkRoot = Join-Path $pfx86 "Windows Kits\10\Lib"
+            $archDir = if ($env:PLATFORM -eq "ARM64") { "arm64" } elseif ($env:PLATFORM -eq "ARM") { "arm" } elseif ($env:PLATFORM -eq "x64") { "x64" } else { "x86" }
+            $sdkDir = Get-ChildItem $sdkRoot -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName "um\$archDir\kernel32.lib") } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+            if (-not $sdkDir) { throw "Windows SDK with $archDir libraries not found under $sdkRoot" }
+            $sdk = $sdkDir.Name
+          }
+          "TARGET_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Target platform: $env:PLATFORM, toolset: $env:TOOLSET, SDK override: $sdk"
+          if ($env:PLATFORM -eq "ARM64") {
+            $vsArm = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+            if (-not $vsArm) { throw "ARM64 C++ build tools component is not installed on this runner" }
+            $armCl = Get-ChildItem (Join-Path $vsArm "VC\Tools\MSVC") -Directory | ForEach-Object { Join-Path $_.FullName "bin\Hostx64\arm64\cl.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $armCl) { throw "ARM64 cl.exe not found" }
+            Write-Host "ARM64 compiler: $armCl"
+          }
+
+      - name: Build NotifyHook and NotifyServer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Invoke-NativeBuild([string]$Project) {
+            $arguments = @($Project, "/t:Rebuild", "/p:Configuration=Release", "/p:Platform=$env:PLATFORM", "/p:PlatformToolset=$env:TOOLSET", "/m:1", "/v:minimal", "/nologo")
+            if ($env:TARGET_SDK) { $arguments += "/p:WindowsTargetPlatformVersion=$env:TARGET_SDK" }
+            Write-Host "MSBuild $($arguments -join ' ')"
+            & $env:MSBUILD @arguments
+            if ($LASTEXITCODE -ne 0) { throw "$Project build failed: $LASTEXITCODE" }
+          }
+          Invoke-NativeBuild "NotifyHook\NotifyHook.vcxproj"
+          Invoke-NativeBuild "NotifyClient\NotifyClient.vcxproj"
+          $hook = if ($env:PLATFORM -eq "Win32") { "NotifyHook\Release\NotifyHook.dll" } else { "NotifyHook\$env:PLATFORM\Release\NotifyHook.dll" }
+          $server = if ($env:PLATFORM -eq "Win32") { "NotifyClient\Release\NotifyServer.exe" } else { "NotifyClient\$env:PLATFORM\Release\NotifyServer.exe" }
+          if (-not (Test-Path $hook)) { throw "Missing hook output: $hook" }
+          if (-not (Test-Path $server)) { throw "Missing server output: $server" }
+          $dest = "dist\raw\NotificationServer\$env:FOLDER"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Copy-Item $hook (Join-Path $dest "NotifyHook.dll") -Force
+          Copy-Item $server (Join-Path $dest "NotifyServer.exe") -Force
+
+      - name: Verify PE machine and hashes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Get-PeMachine([string]$Path) {
+            $stream = [System.IO.File]::OpenRead($Path)
+            try {
+              $reader = New-Object System.IO.BinaryReader -ArgumentList $stream
+              $stream.Position = 0x3C
+              $peOffset = $reader.ReadInt32()
+              $stream.Position = $peOffset + 4
+              return $reader.ReadUInt16()
+            } finally { $stream.Dispose() }
+          }
+          $expected = [Convert]::ToUInt32($env:EXPECTED_MACHINE, 16)
+          foreach ($name in @("NotifyHook.dll", "NotifyServer.exe")) {
+            $file = Join-Path "dist\raw\NotificationServer\$env:FOLDER" $name
+            $machine = Get-PeMachine $file
+            if ($machine -ne $expected) { throw "$name machine=0x$($machine.ToString('X4')), expected=0x$env:EXPECTED_MACHINE" }
+            Write-Host "$name machine=0x$($machine.ToString('X4'))"
+            Get-FileHash $file -Algorithm SHA256 | Format-List
+          }
+
+      - name: Upload architecture artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NotificationServer-${{ matrix.arch }}
+          path: |
+            dist/raw/NotificationServer/${{ matrix.folder }}/NotifyHook.dll
+            dist/raw/NotificationServer/${{ matrix.folder }}/NotifyServer.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  build-ia64:
+    name: IA64 Release (self-hosted VS2010 toolchain)
+    if: ${{ startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.build_ia64) }}
+    runs-on: [self-hosted, windows, ia64]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build IA64 binaries with extracted VS2010 toolchain
+        shell: pwsh
+        env:
+          CONFIGURED_TOOLCHAIN: ${{ vars.IA64_TOOLCHAIN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $toolchain = $env:CONFIGURED_TOOLCHAIN
+          if ([string]::IsNullOrWhiteSpace($toolchain)) {
+            $toolchain = "C:\Tools\VS2010-IA64\toolchain"
+          }
+          if (-not (Test-Path (Join-Path $toolchain "VC\bin\x86_ia64\cl.exe"))) {
+            throw "IA64 toolchain not found at $toolchain. Place the extracted toolchain there or set repository variable IA64_TOOLCHAIN."
+          }
+          $env:IA64_TOOLCHAIN = $toolchain
+          $dest = Join-Path $env:GITHUB_WORKSPACE "dist\raw\NotificationServer\Itanium"
+          & cmd.exe /c "scripts\build-ia64.cmd `"$dest`""
+          if ($LASTEXITCODE -ne 0) { throw "IA64 build script failed: $LASTEXITCODE" }
+          function Get-PeMachine([string]$Path) {
+            $stream = [System.IO.File]::OpenRead($Path)
+            try {
+              $reader = New-Object System.IO.BinaryReader -ArgumentList $stream
+              $stream.Position = 0x3C
+              $peOffset = $reader.ReadInt32()
+              $stream.Position = $peOffset + 4
+              return $reader.ReadUInt16()
+            } finally { $stream.Dispose() }
+          }
+          foreach ($name in @("NotifyHook.dll", "NotifyServer.exe")) {
+            $file = Join-Path $dest $name
+            if (-not (Test-Path $file)) { throw "Missing IA64 output: $file" }
+            $machine = Get-PeMachine $file
+            if ($machine -ne 0x0200) { throw "$name is not IA64: machine=0x$($machine.ToString('X4'))" }
+            Write-Host "$name machine=IA64 (0x0200)"
+            Get-FileHash $file -Algorithm SHA256 | Format-List
+          }
+
+      - name: Upload IA64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NotificationServer-IA64
+          path: |
+            dist/raw/NotificationServer/Itanium/NotifyHook.dll
+            dist/raw/NotificationServer/Itanium/NotifyServer.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  package:
+    name: Package NotificationServer.7z
+    needs:
+      - build-hosted
+      - build-ia64
+    if: ${{ always() && needs.build-hosted.result == 'success' && needs.build-ia64.result == 'success' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') }}
+    runs-on: windows-2022
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Download all architecture artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: NotificationServer-*
+          path: artifacts
+
+      - name: Assemble legacy layout and create NotificationServer.7z
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $map = [ordered]@{
+            x86 = "x86"
+            x64 = "x64"
+            ARM = "ARM"
+            ARM64 = "ARM64"
+            IA64 = "Itanium"
+          }
+          foreach ($arch in $map.Keys) {
+            $src = Join-Path "artifacts" "NotificationServer-$arch"
+            $dst = Join-Path "package\NotificationServer" $map[$arch]
+            New-Item -ItemType Directory -Force -Path $dst | Out-Null
+            foreach ($name in @("NotifyHook.dll", "NotifyServer.exe")) {
+              $item = Join-Path $src $name
+              if (-not (Test-Path $item)) { throw "Missing artifact file: $item" }
+              Copy-Item $item (Join-Path $dst $name) -Force
+            }
+          }
+          New-Item -ItemType Directory -Force -Path "release" | Out-Null
+          if (Test-Path "release\NotificationServer.7z") { Remove-Item "release\NotificationServer.7z" -Force }
+          $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+          if (-not (Test-Path $sevenZip)) { throw "7-Zip not found at $sevenZip" }
+          Push-Location "package"
+          try {
+            & $sevenZip a -t7z -mx=9 -m0=lzma2 -mmt=on -bd -y "..\release\NotificationServer.7z" "NotificationServer"
+            if ($LASTEXITCODE -ne 0) { throw "7-Zip failed: $LASTEXITCODE" }
+          } finally { Pop-Location }
+          & $sevenZip l "release\NotificationServer.7z"
+          Get-FileHash "release\NotificationServer.7z" -Algorithm SHA256 | Format-List
+
+      - name: Upload NotificationServer.7z
+        uses: actions/upload-artifact@v4
+        with:
+          name: NotificationServer-7z
+          path: release/NotificationServer.7z
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release asset for version tag
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $repo = $env:GITHUB_REPOSITORY
+          $tag = $env:TAG_NAME
+          gh release view $tag --repo $repo *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "release\NotificationServer.7z" --repo $repo --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed: $LASTEXITCODE" }
+          } else {
+            gh release create $tag "release\NotificationServer.7z" --repo $repo --title $tag --generate-notes
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed: $LASTEXITCODE" }
+          }

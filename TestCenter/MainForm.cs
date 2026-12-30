@@ -503,6 +503,8 @@ namespace TestCenter
 					AddItem (gData, "szTip", Escape (d.SzTip));
 					AddItem (gData, "szInfo", Escape (d.SzInfo));
 					AddItem (gData, "szInfoTitle", Escape (d.SzInfoTitle));
+					AddItem (gData, "bytesNotifyIconData",
+						string.Format ("{0} 字节：{1}", d.BytesNotifyIconData.Length, FormatBytesHex (d.BytesNotifyIconData)));
 				}
 			}
 			finally
@@ -554,6 +556,18 @@ namespace TestCenter
 			if (size == 4) return "0x" + ((uint)value).ToString ("X8");
 			if (size == 8) return "0x" + unchecked((ulong)value).ToString ("X16");
 			return "0x" + value.ToString ("X");
+		}
+
+		private static string FormatBytesHex (byte [] data)
+		{
+			if (data == null || data.Length == 0) return string.Empty;
+			var sb = new StringBuilder (data.Length * 3);
+			for (int i = 0; i < data.Length; i++)
+			{
+				if (i > 0) sb.Append (' ');
+				sb.Append (data [i].ToString ("X2"));
+			}
+			return sb.ToString ();
 		}
 
 		private static string Escape (string s)

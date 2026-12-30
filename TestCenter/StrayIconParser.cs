@@ -37,6 +37,7 @@ namespace TestCenter
 		public string SzTip = string.Empty;
 		public string SzInfo = string.Empty;
 		public string SzInfoTitle = string.Empty;
+		public byte [] BytesNotifyIconData = new byte [0];
 	}
 
 	public static class StrayIconParser
@@ -81,6 +82,7 @@ namespace TestCenter
 			d.SzTip = ReadStringW (data, ref offset);
 			d.SzInfo = ReadStringW (data, ref offset);
 			d.SzInfoTitle = ReadStringW (data, ref offset);
+			d.BytesNotifyIconData = ReadBytesToEnd (data, ref offset);
 
 			return d;
 		}
@@ -148,6 +150,25 @@ namespace TestCenter
 				offset += 2;
 
 			return str;
+		}
+
+		/// <summary>
+		/// 读取当前位置到帧末尾的全部字节（bytesNotifyIconData）。
+		/// </summary>
+		static byte [] ReadBytesToEnd (byte [] data, ref int offset)
+		{
+			if (offset < 0) offset = 0;
+			if (offset >= data.Length)
+			{
+				offset = data.Length;
+				return new byte [0];
+			}
+
+			int count = data.Length - offset;
+			byte [] bytes = new byte [count];
+			Buffer.BlockCopy (data, offset, bytes, 0, count);
+			offset = data.Length;
+			return bytes;
 		}
 
 		static void EnsureRange (byte [] data, int offset, int size)

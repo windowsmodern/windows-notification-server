@@ -1,9 +1,9 @@
-// ÏÂÁĞ ifdef ¿éÊÇ´´½¨Ê¹´Ó DLL µ¼³ö¸ü¼òµ¥µÄ
-// ºêµÄ±ê×¼·½·¨¡£´Ë DLL ÖĞµÄËùÓĞÎÄ¼ş¶¼ÊÇÓÃÃüÁîĞĞÉÏ¶¨ÒåµÄ NOTIFYHOOK_EXPORTS
-// ·ûºÅ±àÒëµÄ¡£ÔÚÊ¹ÓÃ´Ë DLL µÄ
-// ÈÎºÎÆäËûÏîÄ¿ÉÏ²»Ó¦¶¨Òå´Ë·ûºÅ¡£ÕâÑù£¬Ô´ÎÄ¼şÖĞ°üº¬´ËÎÄ¼şµÄÈÎºÎÆäËûÏîÄ¿¶¼»á½«
-// NOTIFYHOOK_API º¯ÊıÊÓÎªÊÇ´Ó DLL µ¼ÈëµÄ£¬¶ø´Ë DLL Ôò½«ÓÃ´Ëºê¶¨ÒåµÄ
-// ·ûºÅÊÓÎªÊÇ±»µ¼³öµÄ¡£
+ï»¿// ä¸‹åˆ— ifdef å—æ˜¯åˆ›å»ºä½¿ä» DLL å¯¼å‡ºæ›´ç®€å•çš„
+// å®çš„æ ‡å‡†æ–¹æ³•ã€‚æ­¤ DLL ä¸­çš„æ‰€æœ‰æ–‡ä»¶éƒ½æ˜¯ç”¨å‘½ä»¤è¡Œä¸Šå®šä¹‰çš„ NOTIFYHOOK_EXPORTS
+// ç¬¦å·ç¼–è¯‘çš„ã€‚åœ¨ä½¿ç”¨æ­¤ DLL çš„
+// ä»»ä½•å…¶ä»–é¡¹ç›®ä¸Šä¸åº”å®šä¹‰æ­¤ç¬¦å·ã€‚è¿™æ ·ï¼Œæºæ–‡ä»¶ä¸­åŒ…å«æ­¤æ–‡ä»¶çš„ä»»ä½•å…¶ä»–é¡¹ç›®éƒ½ä¼šå°†
+// NOTIFYHOOK_API å‡½æ•°è§†ä¸ºæ˜¯ä» DLL å¯¼å…¥çš„ï¼Œè€Œæ­¤ DLL åˆ™å°†ç”¨æ­¤å®å®šä¹‰çš„
+// ç¬¦å·è§†ä¸ºæ˜¯è¢«å¯¼å‡ºçš„ã€‚
 #ifdef NOTIFYHOOK_EXPORTS
 #define NOTIFYHOOK_API __declspec(dllexport)
 #else
@@ -23,7 +23,7 @@ EXTERN_C NHAPI void NhForceReset ();
 EXTERN_C NHAPI BOOL NhIsHookAlive ();
 
 #ifndef DEFAULT_VALUE
-#if __cplusplus
+#if __cplusplus && defined (_MSC_VER) && _MSC_VER >= 1800
 #define DEFAULT_VALUE(_dflt_value_) = (_dflt_value_)
 #else
 #define DEFAULT_VALUE(_dflt_value_)
@@ -42,7 +42,9 @@ typedef struct _STRAYICONDATA
 	hWnd | uId | uFlags | uCallbackMsg |
 	hIcon | dwState | dwStateMask | 
 	uTimeout | uVersion | dwInfoFlags | guidItem |
-	szTip | szInfo | szInfoTitle
+	szTip | szInfo | szInfoTitle | bytesNotifyIconData
+	bytesNotifyIconData ä¸ºç´§è·Ÿåœ¨ szInfoTitle ç»ˆæ­¢ç¬¦ä¹‹åçš„åŸå§‹å­—èŠ‚ï¼ˆé•¿åº¦ä¸º dwSize å‡å»æ­¤å‰å…¨éƒ¨å­—æ®µï¼‰ï¼Œå†…å®¹ä¸º Shell32 ä¼ å…¥çš„è§„èŒƒåŒ–å†…éƒ¨å¯¹è±¡ã€‚
+	uTimeout ä¸ uVersion å…±ç”¨åŸå§‹è”åˆå­—æ®µï¼šä»… NIM_SETVERSION æ—¶å°†åŸå€¼å†™å…¥ uVersionï¼Œå…¶ä½™æ¶ˆæ¯å†™å…¥ uTimeoutã€‚
 	*/
 	BYTE bBuffer [4];
 } STRAYICONDATA, *PSTRAYICONDATA;

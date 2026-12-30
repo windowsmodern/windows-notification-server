@@ -1,14 +1,21 @@
-#pragma once
+ï»¿#pragma once
 #pragma once
 #include <Windows.h>
+#if defined (_MSC_VER) && _MSC_VER < 1800
+#define CRISECT_DELETE
+#define CRISECT_NOEXCEPT
+#else
+#define CRISECT_DELETE = delete
+#define CRISECT_NOEXCEPT noexcept
+#endif
 class CriticalSection
 {
 	private:
 	CRITICAL_SECTION m_csection;
 	public:
 	CriticalSection (DWORD spinCount = 4000) { InitializeCriticalSectionAndSpinCount (&m_csection, spinCount); }
-	CriticalSection (const CriticalSection &) = delete;
-	CriticalSection &operator = (const CriticalSection &) = delete;
+	CriticalSection (const CriticalSection &) CRISECT_DELETE;
+	CriticalSection &operator = (const CriticalSection &) CRISECT_DELETE;
 	~CriticalSection () { DeleteCriticalSection (&m_csection); }
 	void Lock () { EnterCriticalSection (&m_csection); }
 	void Unlock () { LeaveCriticalSection (&m_csection); }
@@ -18,8 +25,8 @@ class CriticalSection
 		public:
 		explicit ScopedLock (CriticalSection &cs): m_cs (cs) { m_cs.Lock (); }
 		~ScopedLock () { m_cs.Unlock (); }
-		ScopedLock (const ScopedLock &) = delete;
-		ScopedLock &operator = (const ScopedLock &) = delete;
+		ScopedLock (const ScopedLock &) CRISECT_DELETE;
+		ScopedLock &operator = (const ScopedLock &) CRISECT_DELETE;
 		private:
 		CriticalSection& m_cs;
 	};
@@ -43,15 +50,15 @@ ref struct TaskStructEvent
 	): post (postfunc), postargs (postargs)
 	{
 		if (prefunc == nullptr) {
-#pragma message("¾¯¸æ£ºÔ¤´¦Àíº¯ÊıÖ¸ÕëÎª¿Õ£¬¿ÉÄÜÌø¹ı³õÊ¼»¯²Ù×÷")
+#pragma message("è­¦å‘Šï¼šé¢„å¤„ç†å‡½æ•°æŒ‡é’ˆä¸ºç©ºï¼Œå¯èƒ½è·³è¿‡åˆå§‹åŒ–æ“ä½œ")
 		}
 		if (prefunc)
 		{
 			if (preargs)
 			{
-#pragma region ²ÎÊıÑéÖ¤Ê¾Àı
+#pragma region å‚æ•°éªŒè¯ç¤ºä¾‹
 				/*
-				Êµ¼ÊÏîÄ¿ÖĞÓ¦Ìí¼Ó¾ßÌåÀàĞÍ¼ì²é£¬ÀıÈç£º
+				å®é™…é¡¹ç›®ä¸­åº”æ·»åŠ å…·ä½“ç±»å‹æ£€æŸ¥ï¼Œä¾‹å¦‚ï¼š
 				ValidateArgsType<Button^>(preargs);
 				*/
 #pragma endregion
@@ -64,7 +71,7 @@ ref struct TaskStructEvent
 	{
 		if (post == nullptr)
 		{
-#pragma message("¾¯¸æ£ººó´¦Àíº¯ÊıÖ¸ÕëÎª¿Õ£¬×ÊÔ´¿ÉÄÜÎŞ·¨ÕıÈ·ÊÍ·Å")
+#pragma message("è­¦å‘Šï¼šåå¤„ç†å‡½æ•°æŒ‡é’ˆä¸ºç©ºï¼Œèµ„æºå¯èƒ½æ— æ³•æ­£ç¡®é‡Šæ”¾")
 			return;
 		}
 		try
@@ -74,7 +81,7 @@ ref struct TaskStructEvent
 		}
 		catch (Exception ^e)
 		{
-#pragma message("×¢Òâ£ººó´¦ÀíÖĞµÄÒì³£ĞèÊÖ¶¯´¦Àí")
+#pragma message("æ³¨æ„ï¼šåå¤„ç†ä¸­çš„å¼‚å¸¸éœ€æ‰‹åŠ¨å¤„ç†")
 		}
 	}
 };
@@ -87,7 +94,7 @@ TaskStructEvent _varname_taskname_ ( \
 )
 #endif
 
-#ifdef __cplusplus
+#if defined (__cplusplus) && (!defined (_MSC_VER) || _MSC_VER >= 1800)
 #include <functional>
 #include <utility>
 template <typename PreCallback, typename PostCallback> class ScopedEvent
@@ -98,17 +105,17 @@ template <typename PreCallback, typename PostCallback> class ScopedEvent
 	{
 		static_assert (
 			std::is_constructible <std::function <void ()>, PreCallback>::value,
-			"Ô¤´¦Àí»Øµ÷±ØĞë¿É×ª»»Îª void () ÀàĞÍ"
+			"é¢„å¤„ç†å›è°ƒå¿…é¡»å¯è½¬æ¢ä¸º void () ç±»å‹"
 			);
 
 		if (pre) { pre (); }
 	}
-	~ScopedEvent () noexcept
+	~ScopedEvent () CRISECT_NOEXCEPT
 	{
 		if (m_post) { m_post (); }
 	}
-	ScopedEvent (const ScopedEvent &) = delete;
-	ScopedEvent &operator = (const ScopedEvent &) = delete;
+	ScopedEvent (const ScopedEvent &) CRISECT_DELETE;
+	ScopedEvent &operator = (const ScopedEvent &) CRISECT_DELETE;
 	ScopedEvent (ScopedEvent &&) = default;
 	ScopedEvent &operator =(ScopedEvent &&) = default;
 	private:

@@ -102,6 +102,13 @@ namespace TestCenter
 			sb.AppendLine (string.Format ("  szTip：{0}", Escape (d.SzTip)));
 			sb.AppendLine (string.Format ("  szInfo：{0}", Escape (d.SzInfo)));
 			sb.AppendLine (string.Format ("  szInfoTitle：{0}", Escape (d.SzInfoTitle)));
+			sb.AppendLine (string.Format ("  bytesNotifyIconData：{0} 字节", d.BytesNotifyIconData.Length));
+			if (d.BytesNotifyIconData.Length > 0)
+			{
+				sb.AppendLine ("  bytesNotifyIconData（十六进制）：");
+				sb.Append (StrayIconParser.FormatHexDump (d.BytesNotifyIconData));
+				sb.AppendLine ();
+			}
 		}
 
 		// ---------------- 完整字节集 ----------------

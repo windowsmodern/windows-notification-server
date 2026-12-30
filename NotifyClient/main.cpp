@@ -1,4 +1,4 @@
-// Injector.cpp : NotifyHook ×¢ÈëÆ÷Ö÷³ÌĞò
+ï»¿// Injector.cpp : NotifyHook æ³¨å…¥å™¨ä¸»ç¨‹åº
 //
 #define HMODULE_MODE_EXE
 
@@ -9,13 +9,22 @@
 #include <sstream>
 #include <locale>
 #include <cwctype>
+#include <stdint.h>
 #include "crisect.h"
+
+template <typename T>
+static std::wstring CompatToWString (T value)
+{
+	std::wostringstream stream;
+	stream << value;
+	return stream.str ();
+}
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "kernel32.lib")
 
 // ============================================================
-// ³£Á¿
+// å¸¸é‡
 // ============================================================
 #define PIPE_NAME       L"\\\\.\\pipe\\NotifyHookInjectorPipe"
 #define MUTEX_NAME      L"Local\\NotifyHookInjectorMutex"
@@ -24,7 +33,7 @@
 #define MAX_COUNTED_TIMEOUT_LEASES 4096
 
 // ============================================================
-// µ¼³öº¯ÊıÀàĞÍ
+// å¯¼å‡ºå‡½æ•°ç±»å‹
 // ============================================================
 typedef HRESULT (*PFN_NhInstallHook) ();
 typedef HRESULT (*PFN_NhUninstallHook) ();
@@ -33,7 +42,7 @@ typedef void (*PFN_NhForceReset) ();
 typedef BOOL (*PFN_NhIsHookAlive) ();
 
 // ============================================================
-// È«¾Ö×´Ì¬
+// å…¨å±€çŠ¶æ€
 // ============================================================
 static HANDLE g_hMutex = NULL;
 static HANDLE g_hStopEvent = NULL;
@@ -89,7 +98,7 @@ static void CancelAllTimedRegistrationsLocked ();
 static std::wstring TimeoutExitModeName (bool unExit, bool unRefExit);
 
 // ============================================================
-// Êä³ö¸¨Öú
+// è¾“å‡ºè¾…åŠ©
 // ============================================================
 static std::wstring GetLocalTimeString ()
 {
@@ -120,7 +129,7 @@ static void OutputError (const std::wstring &msg)
 }
 
 // ============================================================
-// ÇåÆÁ
+// æ¸…å±
 // ============================================================
 static void ClearConsole ()
 {
@@ -137,7 +146,7 @@ static void ClearConsole ()
 }
 
 // ============================================================
-// Â·¾¶¸¨Öú
+// è·¯å¾„è¾…åŠ©
 // ============================================================
 static std::wstring GetExeDirectory ()
 {
@@ -155,7 +164,7 @@ static std::wstring GetHookDllPath ()
 }
 
 // ============================================================
-// Ê®Áù½øÖÆ¸ñÊ½»¯
+// åå…­è¿›åˆ¶æ ¼å¼åŒ–
 // ============================================================
 static std::wstring ToHex (HRESULT hr)
 {
@@ -165,7 +174,7 @@ static std::wstring ToHex (HRESULT hr)
 }
 
 // ============================================================
-// DLL ¼ÓÔØ
+// DLL åŠ è½½
 // ============================================================
 static bool LoadHookDll ()
 {
@@ -176,7 +185,7 @@ static bool LoadHookDll ()
 	if (!g_hDll)
 	{
 		OutputError (L"Failed to load NotifyHook.dll (err=" +
-			std::to_wstring (GetLastError ()) + L", path=" + dllPath + L")");
+			CompatToWString (GetLastError ()) + L", path=" + dllPath + L")");
 		return false;
 	}
 
@@ -195,7 +204,7 @@ static bool LoadHookDll ()
 	return true;
 }
 
-// ´ò¿ª³ĞÔØ Shell_TrayWnd µÄ½ø³ÌÍ¬²½¾ä±ú
+// æ‰“å¼€æ‰¿è½½ Shell_TrayWnd çš„è¿›ç¨‹åŒæ­¥å¥æŸ„
 static HANDLE OpenExplorerSyncHandle ()
 {
 	HWND hTray = FindWindowW (L"Shell_TrayWnd", nullptr);
@@ -208,7 +217,7 @@ static HANDLE OpenExplorerSyncHandle ()
 	return OpenProcess (SYNCHRONIZE, FALSE, pid);
 }
 
-// µÈ´ıĞÂµÄÍĞÅÌ´°¿Ú³öÏÖ£¨´ø³¬Ê± / Í£Ö¹ÊÂ¼şÏìÓ¦£©
+// ç­‰å¾…æ–°çš„æ‰˜ç›˜çª—å£å‡ºç°ï¼ˆå¸¦è¶…æ—¶ / åœæ­¢äº‹ä»¶å“åº”ï¼‰
 static bool WaitForNewTrayWindow (DWORD timeoutMs)
 {
 	DWORD start = GetTickCount ();
@@ -236,7 +245,7 @@ static DWORD WINAPI ExplorerWatchThread (LPVOID)
 			HANDLE handles [2] = { hExplorer, g_hStopEvent };
 			DWORD wr = WaitForMultipleObjects (2, handles, FALSE, INFINITE);
 			CloseHandle (hExplorer);
-			if (wr == WAIT_OBJECT_0 + 1) break;      // Í£Ö¹ÊÂ¼ş
+			if (wr == WAIT_OBJECT_0 + 1) break;      // åœæ­¢äº‹ä»¶
 			if (wr != WAIT_OBJECT_0) continue;
 
 			Output (L"[Watch] explorer.exe terminated. Resetting hook state...");
@@ -244,7 +253,7 @@ static DWORD WINAPI ExplorerWatchThread (LPVOID)
 			{
 				CreateScopedLock (g_hookLock);
 				g_hookState = false;
-				// Ö»ÓĞ¼ÆÊıÖµ > 0 ²Å±ê¼Ç"´ıÖØ×°"
+				// åªæœ‰è®¡æ•°å€¼ > 0 æ‰æ ‡è®°"å¾…é‡è£…"
 				pendingReinstall = (g_hookRefCount > 0);
 			}
 			WaitForNewTrayWindow (15000);
@@ -254,10 +263,10 @@ static DWORD WINAPI ExplorerWatchThread (LPVOID)
 			Sleep (500);
 		}
 
-		// ÖÜÆÚĞÔ³¢ÊÔÖØ×°£¨º¬Ê×´Î½øÈëºÍÊ§°ÜÖØÊÔ£©
+		// å‘¨æœŸæ€§å°è¯•é‡è£…ï¼ˆå«é¦–æ¬¡è¿›å…¥å’Œå¤±è´¥é‡è¯•ï¼‰
 		if (pendingReinstall && WaitForSingleObject (g_hStopEvent, 0) != WAIT_OBJECT_0)
 		{
-			Sleep (800);   // ¸ø explorer Ò»µã³õÊ¼»¯Ê±¼ä
+			Sleep (800);   // ç»™ explorer ä¸€ç‚¹åˆå§‹åŒ–æ—¶é—´
 			if (g_pfnInstallHook)
 			{
 				HRESULT hr = g_pfnInstallHook ();
@@ -266,13 +275,13 @@ static DWORD WINAPI ExplorerWatchThread (LPVOID)
 					CreateScopedLock (g_hookLock);
 					g_hookState = true;
 					int64_t rc = g_hookRefCount;
-					Output (L"[Watch] Hook reinstalled on new explorer. RefCount=" + std::to_wstring (rc));
+					Output (L"[Watch] Hook reinstalled on new explorer. RefCount=" + CompatToWString (rc));
 					pendingReinstall = false;
 				}
 				else
 				{
 					Output (L"[Watch] Reinstall failed, will retry. HRESULT=0x" + ToHex (hr));
-					Sleep (2000);   // ÖØÊÔ½ÚÁ÷
+					Sleep (2000);   // é‡è¯•èŠ‚æµ
 				}
 			}
 		}
@@ -283,7 +292,7 @@ static DWORD WINAPI ExplorerWatchThread (LPVOID)
 }
 
 // ============================================================
-// ÃüÁîÊµÏÖ
+// å‘½ä»¤å®ç°
 // ============================================================
 static std::wstring CommandRegister ()
 {
@@ -329,7 +338,7 @@ static std::wstring CommandUnregister ()
 	}
 	return L"Failed to unregister hook. HRESULT=0x" + ToHex (hr);
 }
-// ¼Æ´Î×¢²á£º+1£»¹³×ÓÎ´°²×°Ê±²ÅÕæÕı°²×°
+// è®¡æ¬¡æ³¨å†Œï¼š+1ï¼›é’©å­æœªå®‰è£…æ—¶æ‰çœŸæ­£å®‰è£…
 static std::wstring CommandRegisterCounted ()
 {
 	CreateScopedLock (g_hookLock);
@@ -344,10 +353,10 @@ static std::wstring CommandRegisterCounted ()
 	}
 
 	++ g_hookRefCount;
-	return L"Hook ref-count registered. RefCount=" + std::to_wstring (g_hookRefCount);
+	return L"Hook ref-count registered. RefCount=" + CompatToWString (g_hookRefCount);
 }
 
-// ¼Æ´Î·´×¢²á£º-1£»¼ÆÊı½µµ½ 0 Ê±²ÅÕæÕıĞ¶ÔØ
+// è®¡æ¬¡åæ³¨å†Œï¼š-1ï¼›è®¡æ•°é™åˆ° 0 æ—¶æ‰çœŸæ­£å¸è½½
 static std::wstring CommandUnregisterCounted ()
 {
 	CreateScopedLock (g_hookLock);
@@ -357,7 +366,7 @@ static std::wstring CommandUnregisterCounted ()
 	if (g_hookRefCount <= 0)
 	{
 		g_hookRefCount = 0;
-		// Èô¹³×Ó²»ÖªÎªºÎÈÔ´æÔÚ£¬Ò»²¢Çåµô
+		// è‹¥é’©å­ä¸çŸ¥ä¸ºä½•ä»å­˜åœ¨ï¼Œä¸€å¹¶æ¸…æ‰
 		if (g_pfnHookExists && g_pfnHookExists ())
 		{
 			g_pfnUninstallHook ();
@@ -377,7 +386,7 @@ static std::wstring CommandUnregisterCounted ()
 			HRESULT hr = g_pfnUninstallHook ();
 			if (FAILED (hr))
 			{
-				++ g_hookRefCount;  // »Ø¹ö
+				++ g_hookRefCount;  // å›æ»š
 				return L"Failed to unregister hook. HRESULT=0x" + ToHex (hr);
 			}
 		}
@@ -387,7 +396,7 @@ static std::wstring CommandUnregisterCounted ()
 		return L"Hook ref count reached 0; hook unregistered";
 	}
 
-	return L"Hook ref-count unregistered. RefCount=" + std::to_wstring (g_hookRefCount);
+	return L"Hook ref-count unregistered. RefCount=" + CompatToWString (g_hookRefCount);
 }
 
 static std::wstring CommandShow ()
@@ -455,7 +464,7 @@ static std::wstring CommandHelp ()
 		L"No argument:  Become primary instance if none exists, otherwise query state.";
 }
 
-// clear£ºÇåÆÁºóÊä³öÒ»¾ä
+// clearï¼šæ¸…å±åè¾“å‡ºä¸€å¥
 static std::wstring CommandClear ()
 {
 	ClearConsole ();
@@ -463,7 +472,7 @@ static std::wstring CommandClear ()
 	return L"";
 }
 
-// quiet£º²îÒì»¯£¬ÒÑ¾­ÊÇ quiet ÔòÊ²Ã´¶¼²»×ö
+// quietï¼šå·®å¼‚åŒ–ï¼Œå·²ç»æ˜¯ quiet åˆ™ä»€ä¹ˆéƒ½ä¸åš
 static std::wstring CommandQuiet ()
 {
 	if (g_quiet) return L"";
@@ -472,7 +481,7 @@ static std::wstring CommandQuiet ()
 	return L"";
 }
 
-// verbose£º²îÒì»¯£¬ÒÑ¾­ÊÇ verbose ÔòÊ²Ã´¶¼²»×ö
+// verboseï¼šå·®å¼‚åŒ–ï¼Œå·²ç»æ˜¯ verbose åˆ™ä»€ä¹ˆéƒ½ä¸åš
 static std::wstring CommandVerbose ()
 {
 	if (!g_quiet) return L"";
@@ -481,7 +490,7 @@ static std::wstring CommandVerbose ()
 	return L"";
 }
 
-// exit£ºÇëÇóÖ÷ÊµÀıÍË³ö
+// exitï¼šè¯·æ±‚ä¸»å®ä¾‹é€€å‡º
 static std::wstring CommandExit ()
 {
 	if (g_hStopEvent)
@@ -516,7 +525,7 @@ static std::wstring CommandUnregisterCountedExit ()
 }
 
 // ============================================================
-// ÃüÁî¹éÒ»»¯Óë·Ö·¢
+// å‘½ä»¤å½’ä¸€åŒ–ä¸åˆ†å‘
 // ============================================================
 // ============================================================
 // Timed registration scheduler (Windows XP compatible)
@@ -559,12 +568,12 @@ static bool ProcessExpiredTimeoutsLocked (DWORD now, std::vector<std::wstring> &
 		if (unExit)
 		{
 			g_hookRefCount = 0;
-			messages.push_back (L"Timed registration expired after " + std::to_wstring (expiredMs) + L" ms; shutting down (-un-exit).");
+			messages.push_back (L"Timed registration expired after " + CompatToWString (expiredMs) + L" ms; shutting down (-un-exit).");
 			exitRequested = true;
 			return true;
 		}
 
-		std::wstring msg = L"Timed registration expired after " + std::to_wstring (expiredMs) + L" ms; ";
+		std::wstring msg = L"Timed registration expired after " + CompatToWString (expiredMs) + L" ms; ";
 		if (g_hDll && g_pfnHookExists && g_pfnHookExists ())
 		{
 			HRESULT hr = g_pfnUninstallHook ();
@@ -603,8 +612,8 @@ static bool ProcessExpiredTimeoutsLocked (DWORD now, std::vector<std::wstring> &
 	{
 		const CountedTimeoutLease &lease = expired [i];
 		bool unregistered = false;
-		std::wstring msg = L"Timed counted lease expired. LeaseId=" + std::to_wstring (lease.Id) +
-			L" TimeoutMs=" + std::to_wstring (lease.TimeoutMs);
+		std::wstring msg = L"Timed counted lease expired. LeaseId=" + CompatToWString (lease.Id) +
+			L" TimeoutMs=" + CompatToWString (lease.TimeoutMs);
 
 		if (g_hookRefCount > 0) -- g_hookRefCount;
 		// A still-active plain timed registration owns the baseline reference.
@@ -636,7 +645,7 @@ static bool ProcessExpiredTimeoutsLocked (DWORD now, std::vector<std::wstring> &
 		}
 		else
 		{
-			msg += L"; RefCount=" + std::to_wstring (g_hookRefCount) + L"; hook remains registered.";
+			msg += L"; RefCount=" + CompatToWString (g_hookRefCount) + L"; hook remains registered.";
 		}
 
 		// -un-exit has priority over -un-ref-exit.
@@ -753,7 +762,8 @@ static std::wstring NormalizeCommand (const std::wstring &arg)
 	std::wstring s = arg;
 	if (!s.empty () && (s [0] == L'/' || s [0] == L'-'))
 		s = s.substr (1);
-	for (auto &c : s) c = (wchar_t)towlower (c);
+	for (std::wstring::iterator it = s.begin (); it != s.end (); ++ it)
+		*it = (wchar_t)towlower (*it);
 	while (!s.empty () && (s.back () == L' ' || s.back () == L'\t' ||
 		s.back () == L'\r' || s.back () == L'\n'))
 		s.pop_back ();
@@ -907,7 +917,7 @@ static bool IsExitCommand (const std::wstring &rawCmd)
 }
 
 // ============================================================
-// ¹ÜµÀ IPC£º¿Í»§¶Ë
+// ç®¡é“ IPCï¼šå®¢æˆ·ç«¯
 // ============================================================
 static bool SendCommandToInstance (const std::wstring &cmd, std::wstring &outReply)
 {
@@ -957,12 +967,12 @@ static bool SendCommandToInstance (const std::wstring &cmd, std::wstring &outRep
 }
 
 // ============================================================
-// ¼æÈİ Windows XP£ºCancelIoEx ÊÇ Vista Ö®ºó²ÅÌá¹©µÄ API
+// å…¼å®¹ Windows XPï¼šCancelIoEx æ˜¯ Vista ä¹‹åæ‰æä¾›çš„ API
 // ============================================================
 typedef BOOL (WINAPI *PFN_CancelIoEx) (HANDLE hFile, LPOVERLAPPED lpOverlapped);
 
-// ÔËĞĞÊ±½âÎö CancelIoEx£¬²»ÒªÔÚµ¼Èë±íÀïÁôÏÂ Vista ¼°ÒÔÉÏÏµÍ³µÄÈë¿Úµã£¬
-// ·ñÔò Windows XP µÄ¼ÓÔØÆ÷»áÖ±½Ó±¨¡°ÎŞ·¨¶¨Î»³ÌĞòÊäÈëµã¡±¡£
+// è¿è¡Œæ—¶è§£æ CancelIoExï¼Œä¸è¦åœ¨å¯¼å…¥è¡¨é‡Œç•™ä¸‹ Vista åŠä»¥ä¸Šç³»ç»Ÿçš„å…¥å£ç‚¹ï¼Œ
+// å¦åˆ™ Windows XP çš„åŠ è½½å™¨ä¼šç›´æ¥æŠ¥â€œæ— æ³•å®šä½ç¨‹åºè¾“å…¥ç‚¹â€ã€‚
 static PFN_CancelIoEx GetCancelIoExProc ()
 {
 	static PFN_CancelIoEx s_pfnCancelIoEx = NULL;
@@ -977,9 +987,9 @@ static PFN_CancelIoEx GetCancelIoExProc ()
 	return s_pfnCancelIoEx;
 }
 
-// È¡Ïû¾ä±úÉÏ¹ÒÆğµÄÖØµş IO¡£
-// Windows XP / Server 2003 Ã»ÓĞ CancelIoEx£¬ÍË»¯Îª CancelIo£º´Ë´¦¹ÒÆğµÄ
-// ConnectNamedPipe ÕıÊÇÓÉ±¾Ïß³Ì×Ô¼º·¢ÆğµÄ£¬CancelIo ×ãÒÔ°ÑËüÈ¡Ïû¡£
+// å–æ¶ˆå¥æŸ„ä¸ŠæŒ‚èµ·çš„é‡å  IOã€‚
+// Windows XP / Server 2003 æ²¡æœ‰ CancelIoExï¼Œé€€åŒ–ä¸º CancelIoï¼šæ­¤å¤„æŒ‚èµ·çš„
+// ConnectNamedPipe æ­£æ˜¯ç”±æœ¬çº¿ç¨‹è‡ªå·±å‘èµ·çš„ï¼ŒCancelIo è¶³ä»¥æŠŠå®ƒå–æ¶ˆã€‚
 static void CancelPendingIo (HANDLE hFile, LPOVERLAPPED lpOverlapped)
 {
 	PFN_CancelIoEx pfnCancelIoEx = GetCancelIoExProc ();
@@ -988,14 +998,14 @@ static void CancelPendingIo (HANDLE hFile, LPOVERLAPPED lpOverlapped)
 	else
 		::CancelIo (hFile);
 
-	// µÈÈ¡ÏûÕæÕıÍê³ÉÔÙ·µ»Ø£¬±ÜÃâ IO ÈÔ¹ÒÆğÊ±¾Í¹Ø±Õ¾ä±ú
+	// ç­‰å–æ¶ˆçœŸæ­£å®Œæˆå†è¿”å›ï¼Œé¿å… IO ä»æŒ‚èµ·æ—¶å°±å…³é—­å¥æŸ„
 	if (lpOverlapped && lpOverlapped->hEvent)
 		WaitForSingleObject (lpOverlapped->hEvent, 1000);
 }
 
 
 // ============================================================
-// ¹ÜµÀ IPC£º·şÎñÆ÷Ïß³Ì
+// ç®¡é“ IPCï¼šæœåŠ¡å™¨çº¿ç¨‹
 // ============================================================
 static DWORD WINAPI PipeServerThread (LPVOID)
 {
@@ -1049,7 +1059,7 @@ static DWORD WINAPI PipeServerThread (LPVOID)
 			if (!reply.empty ())
 				Output (reply);
 
-			// ÏÈ°Ñ»Ø¸´·¢¸ø¶Ô·½£¬ÔÙ¾ö¶¨ÊÇ·ñÍË³ö£¬±ÜÃâ¶ª»Ø¸´
+			// å…ˆæŠŠå›å¤å‘ç»™å¯¹æ–¹ï¼Œå†å†³å®šæ˜¯å¦é€€å‡ºï¼Œé¿å…ä¸¢å›å¤
 			DWORD written = 0;
 			WriteFile (hPipe, reply.c_str (),
 				(DWORD)(reply.length () * sizeof (WCHAR)), &written, NULL);
@@ -1057,7 +1067,7 @@ static DWORD WINAPI PipeServerThread (LPVOID)
 
 			if (IsExitCommand (rawCmd))
 			{
-				// »Ø¸´ÒÑËÍ´ï£¬Ö÷Ïß³Ì»áÔÚ WaitForSingleObject ĞÑÀ´²¢ÇåÀí
+				// å›å¤å·²é€è¾¾ï¼Œä¸»çº¿ç¨‹ä¼šåœ¨ WaitForSingleObject é†’æ¥å¹¶æ¸…ç†
 				SetEvent (g_hStopEvent);
 			}
 		}
@@ -1069,7 +1079,7 @@ static DWORD WINAPI PipeServerThread (LPVOID)
 }
 
 // ============================================================
-// Ctrl+C ´¦ÀíÆ÷
+// Ctrl+C å¤„ç†å™¨
 // ============================================================
 static BOOL WINAPI ConsoleCtrlHandler (DWORD ctrlType)
 {
@@ -1087,21 +1097,21 @@ static BOOL WINAPI ConsoleCtrlHandler (DWORD ctrlType)
 }
 
 // ============================================================
-// Ö÷ÊµÀı
+// ä¸»å®ä¾‹
 // ============================================================
 static int RunAsPrimary (const std::vector<std::wstring> &commands)
 {
 	g_hookLockInit = true;
 
 	Output (L"NotifyHook injector started as PRIMARY instance (PID=" +
-		std::to_wstring (GetCurrentProcessId ()) + L")");
+		CompatToWString (GetCurrentProcessId ()) + L")");
 
-	// ¼ÓÔØ DLL ²¢¼ì²éµ±Ç°×´Ì¬
+	// åŠ è½½ DLL å¹¶æ£€æŸ¥å½“å‰çŠ¶æ€
 	LoadHookDll ();
 	if (g_hDll && g_pfnIsHookAlive && g_pfnIsHookAlive ())
 	{
 		g_hookState = true;
-		g_hookRefCount = 1;   // ±£ÊØ¼ÙÉè£ºÖÁÉÙÓĞÒ»¸ö¾ÉÒıÓÃ£¬·ûºÏ"ÒÑ×¢²á×´Ì¬"
+		g_hookRefCount = 1;   // ä¿å®ˆå‡è®¾ï¼šè‡³å°‘æœ‰ä¸€ä¸ªæ—§å¼•ç”¨ï¼Œç¬¦åˆ"å·²æ³¨å†ŒçŠ¶æ€"
 		Output (L"Hook is currently REGISTERED (assumed RefCount=1)");
 	}
 	if (g_hDll && g_pfnHookExists && g_pfnHookExists ())
@@ -1114,7 +1124,7 @@ static int RunAsPrimary (const std::vector<std::wstring> &commands)
 		Output (L"Hook is currently NOT REGISTERED");
 	}
 
-	// Æô¶¯¹ÜµÀ·şÎñÆ÷Ïß³Ì
+	// å¯åŠ¨ç®¡é“æœåŠ¡å™¨çº¿ç¨‹
 	g_hStopEvent = CreateEventW (NULL, TRUE, FALSE, NULL);
 	if (!StartTimeoutScheduler ())
 	{
@@ -1131,15 +1141,16 @@ static int RunAsPrimary (const std::vector<std::wstring> &commands)
 	g_hExplorerWatchThread = CreateThread (NULL, 0, ExplorerWatchThread, NULL, 0, NULL);
 	if (!g_hExplorerWatchThread)
 	{
-		OutputError (L"Failed to start explorer watch thread");   // ·ÇÖÂÃü£¬¼ÌĞø
+		OutputError (L"Failed to start explorer watch thread");   // éè‡´å‘½ï¼Œç»§ç»­
 	}
 
 	SetConsoleCtrlHandler (ConsoleCtrlHandler, TRUE);
 
-	// Î¨Ò»ÊµÀıÆô¶¯Ê±ÓĞ²ÎÊı£¬Ö±½ÓÖ´ĞĞÕâĞ©ÃüÁî
+	// å”¯ä¸€å®ä¾‹å¯åŠ¨æ—¶æœ‰å‚æ•°ï¼Œç›´æ¥æ‰§è¡Œè¿™äº›å‘½ä»¤
 	bool exitRequested = false;
-	for (const auto &c : commands)
+	for (std::vector<std::wstring>::const_iterator it = commands.begin (); it != commands.end (); ++ it)
 	{
+		const std::wstring &c = *it;
 		std::wstring reply = ProcessCommand (c);
 		if (!reply.empty ())
 			Output (reply);
@@ -1153,7 +1164,7 @@ static int RunAsPrimary (const std::vector<std::wstring> &commands)
 	if (!exitRequested)
 		Output (L"Waiting for commands from other instances... Press Ctrl+C to exit.");
 
-	// ×èÈûµÈ´ıÍ£Ö¹ÊÂ¼ş
+	// é˜»å¡ç­‰å¾…åœæ­¢äº‹ä»¶
 	WaitForSingleObject (g_hStopEvent, INFINITE);
 
 	Output (L"Shutting down...");
@@ -1167,7 +1178,7 @@ static int RunAsPrimary (const std::vector<std::wstring> &commands)
 		g_hExplorerWatchThread = NULL;
 	}
 
-	// ÍË³öÊ±È¡Ïû×¢²á
+	// é€€å‡ºæ—¶å–æ¶ˆæ³¨å†Œ
 	if (g_hookState && g_pfnUninstallHook)
 	{
 		Output (L"Unregistering hook on exit...");
@@ -1180,7 +1191,7 @@ static int RunAsPrimary (const std::vector<std::wstring> &commands)
 	}
 	g_hookRefCount = 0;
 
-	// ÊÕÎ²
+	// æ”¶å°¾
 	SetEvent (g_hStopEvent);
 	if (g_hServerThread)
 	{
@@ -1199,7 +1210,7 @@ static int RunAsPrimary (const std::vector<std::wstring> &commands)
 }
 
 // ============================================================
-// ¸¨ÖúÊµÀı
+// è¾…åŠ©å®ä¾‹
 // ============================================================
 static int RunAsSecondary (const std::vector<std::wstring> &commands)
 {
@@ -1221,8 +1232,9 @@ static int RunAsSecondary (const std::vector<std::wstring> &commands)
 		return 0;
 	}
 
-	for (const auto &c : commands)
+	for (std::vector<std::wstring>::const_iterator it = commands.begin (); it != commands.end (); ++ it)
 	{
+		const std::wstring &c = *it;
 		std::wstring reply;
 		if (SendCommandToInstance (c, reply))
 		{
@@ -1238,7 +1250,7 @@ static int RunAsSecondary (const std::vector<std::wstring> &commands)
 }
 
 // ============================================================
-// Èë¿Ú
+// å…¥å£
 // ============================================================
 int wmain (int argc, wchar_t **argv)
 {
@@ -1314,7 +1326,7 @@ int wmain (int argc, wchar_t **argv)
 	g_hMutex = CreateMutexW (NULL, FALSE, MUTEX_NAME);
 	if (!g_hMutex)
 	{
-		OutputError (L"Failed to create mutex. err=" + std::to_wstring (GetLastError ()));
+		OutputError (L"Failed to create mutex. err=" + CompatToWString (GetLastError ()));
 		return 1;
 	}
 	bool isFirst = (GetLastError () != ERROR_ALREADY_EXISTS);

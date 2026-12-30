@@ -189,10 +189,13 @@ namespace PipeTest
 			string szTip = ReadStringW (data, ref offset);
 			string szInfo = ReadStringW (data, ref offset);
 			string szInfoTitle = ReadStringW (data, ref offset);
+			byte [] bytesNotifyIconData = ReadBytesToEnd (data, ref offset);
 
 			Console.WriteLine ($"szTip: {szTip}");
 			Console.WriteLine ($"szInfo: {szInfo}");
 			Console.WriteLine ($"szInfoTitle: {szInfoTitle}");
+			Console.WriteLine ($"bytesNotifyIconData: {bytesNotifyIconData.Length} 字节");
+			if (bytesNotifyIconData.Length > 0) DumpBytes (bytesNotifyIconData);
 			Console.WriteLine ("========================================\n");
 		}
 
@@ -259,6 +262,25 @@ namespace PipeTest
 				offset += 2;
 
 			return str;
+		}
+
+		/// <summary>
+		/// 读取当前位置到帧末尾的全部字节（bytesNotifyIconData）。
+		/// </summary>
+		static byte [] ReadBytesToEnd (byte [] data, ref int offset)
+		{
+			if (offset < 0) offset = 0;
+			if (offset >= data.Length)
+			{
+				offset = data.Length;
+				return new byte [0];
+			}
+
+			int count = data.Length - offset;
+			byte [] bytes = new byte [count];
+			Buffer.BlockCopy (data, offset, bytes, 0, count);
+			offset = data.Length;
+			return bytes;
 		}
 
 		static void EnsureRange (byte [] data, int offset, int size)

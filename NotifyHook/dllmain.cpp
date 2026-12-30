@@ -1,4 +1,4 @@
-// dllmain.cpp : ¶¨Òå DLL Ó¦ÓÃ³ÌÐòµÄÈë¿Úµã¡£
+ï»¿// dllmain.cpp : å®šä¹‰ DLL åº”ç”¨ç¨‹åºçš„å…¥å£ç‚¹ã€‚
 #include "stdafx.h"
 #include "NotifyHook.h"
 
@@ -23,116 +23,88 @@ UINT g_uUnregSubclassMsg = 0;
 #pragma data_seg()
 #pragma comment(linker, "/section:.SIDEBARNOTIFYHOOKSHARE,rws")
 
-// ´ÓÔ­Ê¼×Ö½Ú¹¹Ôì STRAYICONDATA
-// pNidRaw Ö¸Ïò WM_COPYDATA ÖÐ base + 0x08 ´¦£¨NOTIFYICONDATA ÆðÊ¼£©
-// cbSize Îª pNidRaw Ê× 4 ×Ö½Ú¶Á³öµÄ½á¹¹Ìå´óÐ¡
+// Shell32 ä¼šåœ¨å‘é€ WM_COPYDATA å‰æŠŠè°ƒç”¨è€…çš„ NOTIFYICONDATA è§„èŒƒåŒ–ã€‚
+// å¸§å¸ƒå±€ï¼š[ç­¾å 0x34753423][dwMessage][è§„èŒƒåŒ–å¯¹è±¡]ï¼ŒpNidRaw æŒ‡å‘è§„èŒƒåŒ–å¯¹è±¡ã€‚
+// è§„èŒƒåŒ–å¯¹è±¡å›ºå®šä½¿ç”¨ x86 Unicode å­—æ®µåç§»ï¼šXP ä¸º V3ï¼ˆ0x3B8ï¼‰ï¼ŒVista åŠä»¥ä¸Šä¸º V4ï¼ˆ0x3BCï¼‰ã€‚
+namespace
+{
+	const DWORD NOTIFY_SIGNATURE = 0x34753423;
+	const DWORD CANONICAL_NOTIFY_MIN_SIZE = 0x3B8;
+	const DWORD CANONICAL_NOTIFY_V4_SIZE = 0x3BC;
+	const DWORD CANONICAL_NOTIFY_MAX_SIZE = 4096;
+	const size_t OFF_NOTIFY_HWND = 0x04;
+	const size_t OFF_NOTIFY_UID = 0x08;
+	const size_t OFF_NOTIFY_FLAGS = 0x0C;
+	const size_t OFF_NOTIFY_CALLBACK = 0x10;
+	const size_t OFF_NOTIFY_HICON = 0x14;
+	const size_t OFF_NOTIFY_TIP = 0x18;
+	const size_t OFF_NOTIFY_STATE = 0x118;
+	const size_t OFF_NOTIFY_STATE_MASK = 0x11C;
+	const size_t OFF_NOTIFY_INFO = 0x120;
+	const size_t OFF_NOTIFY_TIMEOUT_VERSION = 0x320;
+	const size_t OFF_NOTIFY_INFO_TITLE = 0x324;
+	const size_t OFF_NOTIFY_INFO_FLAGS = 0x3A4;
+	const size_t OFF_NOTIFY_GUID = 0x3A8;
+	const size_t MAX_NOTIFY_TIP_CHARS = 128;
+	const size_t MAX_NOTIFY_INFO_CHARS = 256;
+	const size_t MAX_NOTIFY_TITLE_CHARS = 64;
+}
+bool IsCanonicalNotifyIconDataSize (DWORD cbSize)
+{
+	return cbSize == CANONICAL_NOTIFY_MIN_SIZE || (cbSize >= CANONICAL_NOTIFY_V4_SIZE && cbSize <= CANONICAL_NOTIFY_MAX_SIZE);
+}
+template <typename T>
+static T ReadNotifyField (const BYTE *pData, size_t offset, size_t cbData)
+{
+	T value = T ();
+	if (pData && offset <= cbData && sizeof (T) <= cbData - offset)
+		memcpy (&value, pData + offset, sizeof (T));
+	return value;
+}
+static std::wstring ReadNotifyWString (const BYTE *pData, size_t offset, size_t maxChars, size_t cbData)
+{
+	std::wstring out;
+	if (!pData || offset >= cbData) return out;
+	const size_t availableChars = (cbData - offset) / sizeof (WCHAR);
+	const size_t limit = maxChars < availableChars ? maxChars : availableChars;
+	const WCHAR *p = (const WCHAR *)(pData + offset);
+	size_t len = 0;
+	while (len < limit && p [len] != L'\0') ++ len;
+	if (len > 0) out.assign (p, len);
+	return out;
+}
+// ä»Ž WM_COPYDATA ä¸­çš„è§„èŒƒåŒ–å¯¹è±¡æž„é€  STRAYICONDATAã€‚
 PSTRAYICONDATA BuildCommonNotifyData (DWORD dwMessage, const BYTE *pNidRaw, DWORD cbSize)
 {
-	if (!pNidRaw) return nullptr;
-	if (cbSize < 4 || cbSize > 4096) return nullptr;
-
-	const bool isW = IsNotifyIconDataW (cbSize);
-	const bool is64 = IsNotifyIconData64 (cbSize);
-	const bool isV1 = IsNotifyIconDataV1 (cbSize);
-	const size_t charSize = isW ? sizeof (WCHAR) : sizeof (CHAR);
-
-	// ---- Í·×Ö¶ÎÆ«ÒÆ£¨Ö»È¡¾öÓÚ 32/64 Î»£¬Óë A/W ÎÞ¹Ø£©----
-	const size_t hWndOff = is64 ? 8 : 4;
-	const size_t uIDOff = is64 ? 16 : 8;
-	const size_t uFlagsOff = is64 ? 20 : 12;
-	const size_t uCallbackOff = is64 ? 24 : 16;
-	const size_t hIconOff = is64 ? 32 : 20;
-	const size_t szTipOff = is64 ? 40 : 24;
-
-	// V1 µÄ szTip Îª 64 ×Ö·û£¬V2+ Îª 128 ×Ö·û
-	const size_t szTipChars = isV1 ? 64 : 128;
-	const size_t szTipBytes = szTipChars * charSize;
-	const size_t szTipEnd = szTipOff + szTipBytes;
-
-	// ---- ¶ÁÈ¡Í·×Ö¶Î ----
-	HWND  hWnd = *(const HWND  *)(pNidRaw + hWndOff);
-	UINT  uID = *(const UINT  *)(pNidRaw + uIDOff);
-	UINT  uFlags = *(const UINT  *)(pNidRaw + uFlagsOff);
-	UINT  uCallback = *(const UINT  *)(pNidRaw + uCallbackOff);
-	HICON hIcon = *(const HICON *)(pNidRaw + hIconOff);
-
-	// ---- Í¨ÓÃ×Ö·û´®¶ÁÈ¡£¨°´ A/W ×ÔÊÊÓ¦£©----
-	auto readStr = [&] (size_t off, size_t maxChars) -> std::wstring {
-		std::wstring out;
-		if (off + maxChars * charSize > cbSize && off >= cbSize) return out;
-
-		if (isW)
-		{
-			const WCHAR *p = (const WCHAR *)(pNidRaw + off);
-			size_t len = 0;
-			while (len < maxChars && p [len] != L'\0') ++ len;
-			out.assign (p, len);
-		}
-		else
-		{
-			const CHAR *p = (const CHAR *)(pNidRaw + off);
-			size_t len = 0;
-			while (len < maxChars && p [len] != '\0') ++ len;
-			if (len > 0)
-			{
-				int wlen = MultiByteToWideChar (CP_ACP, 0, p, (int)len, nullptr, 0);
-				if (wlen > 0)
-				{
-					out.resize (wlen);
-					MultiByteToWideChar (CP_ACP, 0, p, (int)len, &out [0], wlen);
-				}
-			}
-		}
-		return out;
-	};
-
-	std::wstring tip = readStr (szTipOff, szTipChars);
-
-	// ---- V2+ ²ÅÓÐ dwState / szInfo / szInfoTitle / guidItem µÈ ----
-	DWORD dwState = 0, dwStateMask = 0;
-	UINT  uTimeout = 0;
-	DWORD dwInfoFlags = 0;
-	GUID  guidItem = { 0 };
-	std::wstring info, infoTitle;
-
-	if (!isV1)
-	{
-		const size_t dwStateOff = szTipEnd;
-		const size_t dwStateMaskOff = dwStateOff + 4;
-		const size_t szInfoOff = dwStateMaskOff + 4;
-		const size_t szInfoChars = 256;
-		const size_t szInfoBytes = szInfoChars * charSize;
-		const size_t uTimeoutOff = szInfoOff + szInfoBytes;
-		const size_t szInfoTitleOff = uTimeoutOff + 4;
-		const size_t szInfoTitleChars = 64;
-		const size_t szInfoTitleBytes = szInfoTitleChars * charSize;
-		const size_t dwInfoFlagsOff = szInfoTitleOff + szInfoTitleBytes;
-		const size_t guidItemOff = dwInfoFlagsOff + 4;
-
-		// Öð×Ö¶ÎÔ½½ç¼ì²é£¬·ÀÖ¹»ûÐÎ cbSize Ôì³ÉÔ½½ç¶ÁÈ¡
-		if (dwStateOff + 4 <= cbSize) dwState = *(const DWORD *)(pNidRaw + dwStateOff);
-		if (dwStateMaskOff + 4 <= cbSize) dwStateMask = *(const DWORD *)(pNidRaw + dwStateMaskOff);
-		if (uTimeoutOff + 4 <= cbSize) uTimeout = *(const UINT  *)(pNidRaw + uTimeoutOff);
-		if (dwInfoFlagsOff + 4 <= cbSize) dwInfoFlags = *(const DWORD *)(pNidRaw + dwInfoFlagsOff);
-		if (guidItemOff + sizeof (GUID) <= cbSize)
-			memcpy (&guidItem, pNidRaw + guidItemOff, sizeof (GUID));
-
-		if (szInfoOff + szInfoBytes <= cbSize)        info = readStr (szInfoOff, szInfoChars);
-		if (szInfoTitleOff + szInfoTitleBytes <= cbSize) infoTitle = readStr (szInfoTitleOff, szInfoTitleChars);
-	}
-
-	// ---- ¹¹Ôì STRAYICONDATA£¨ÓëÔ­ÊµÏÖÒ»ÖÂ£©----
+	if (!pNidRaw || !IsCanonicalNotifyIconDataSize (cbSize)) return nullptr;
+	const UINT hWndValue = ReadNotifyField <UINT> (pNidRaw, OFF_NOTIFY_HWND, cbSize);
+	const UINT uID = ReadNotifyField <UINT> (pNidRaw, OFF_NOTIFY_UID, cbSize);
+	const UINT uFlags = ReadNotifyField <UINT> (pNidRaw, OFF_NOTIFY_FLAGS, cbSize);
+	const UINT uCallback = ReadNotifyField <UINT> (pNidRaw, OFF_NOTIFY_CALLBACK, cbSize);
+	const UINT hIconValue = ReadNotifyField <UINT> (pNidRaw, OFF_NOTIFY_HICON, cbSize);
+	const HWND hWnd = (HWND)(UINT_PTR)hWndValue;
+	const HICON hIcon = (HICON)(UINT_PTR)hIconValue;
+	const DWORD dwState = ReadNotifyField <DWORD> (pNidRaw, OFF_NOTIFY_STATE, cbSize);
+	const DWORD dwStateMask = ReadNotifyField <DWORD> (pNidRaw, OFF_NOTIFY_STATE_MASK, cbSize);
+	const DWORD dwInfoFlags = ReadNotifyField <DWORD> (pNidRaw, OFF_NOTIFY_INFO_FLAGS, cbSize);
+	const GUID guidItem = ReadNotifyField <GUID> (pNidRaw, OFF_NOTIFY_GUID, cbSize);
+	const UINT timeoutOrVersion = ReadNotifyField <UINT> (pNidRaw, OFF_NOTIFY_TIMEOUT_VERSION, cbSize);
+	const bool isSetVersion = dwMessage == NIM_SETVERSION;
+	const UINT uTimeout = isSetVersion ? 0 : timeoutOrVersion;
+	const UINT uVersion = isSetVersion ? timeoutOrVersion : 0;
+	const std::wstring tip = ReadNotifyWString (pNidRaw, OFF_NOTIFY_TIP, MAX_NOTIFY_TIP_CHARS, cbSize);
+	const std::wstring info = ReadNotifyWString (pNidRaw, OFF_NOTIFY_INFO, MAX_NOTIFY_INFO_CHARS, cbSize);
+	const std::wstring infoTitle = ReadNotifyWString (pNidRaw, OFF_NOTIFY_INFO_TITLE, MAX_NOTIFY_TITLE_CHARS, cbSize);
 	size_t totallen = offsetof (STRAYICONDATA, bBuffer) +
 		sizeof (HWND) + sizeof (UINT) * 3 +
 		sizeof (HICON) + sizeof (DWORD) * 2 +
 		sizeof (UINT) * 2 + sizeof (DWORD) +
 		sizeof (GUID);
 	totallen += (tip.length () + info.length () + infoTitle.length () + 3) * sizeof (WCHAR);
-
+	totallen += cbSize;
 	auto ptid = (PSTRAYICONDATA)malloc (totallen);
 	if (!ptid) return nullptr;
 	ZeroMemory (ptid, totallen);
-
 	ptid->dwSize = (DWORD)totallen;
 	ptid->llTimeStampUtc = GetUtcTimestampSec ();
 	ptid->bHWndSizeOf = sizeof (HWND);
@@ -140,7 +112,6 @@ PSTRAYICONDATA BuildCommonNotifyData (DWORD dwMessage, const BYTE *pNidRaw, DWOR
 	ptid->bHIconSizeOf = sizeof (HICON);
 	ptid->bNone = 'T';
 	ptid->dwMessage = dwMessage;
-
 	auto headptr = (BYTE *)&ptid->bBuffer;
 	*(HWND *)headptr = hWnd;             headptr += sizeof (HWND);
 	((UINT *)headptr) [0] = uID;
@@ -150,13 +121,15 @@ PSTRAYICONDATA BuildCommonNotifyData (DWORD dwMessage, const BYTE *pNidRaw, DWOR
 	((DWORD *)headptr) [0] = dwState;
 	((DWORD *)headptr) [1] = dwStateMask; headptr += sizeof (DWORD) * 2;
 	((UINT *)headptr) [0] = uTimeout;
-	((UINT *)headptr) [1] = 0;           headptr += sizeof (UINT) * 2; // uVersion
+	((UINT *)headptr) [1] = uVersion;    headptr += sizeof (UINT) * 2;
 	*(DWORD *)headptr = dwInfoFlags;     headptr += sizeof (DWORD);
 	*(GUID *)headptr = guidItem;         headptr += sizeof (GUID);
 	auto wstrheader = (WCHAR *)headptr;
 	wcscpy (wstrheader, tip.c_str ());       wstrheader += tip.length () + 1;
 	wcscpy (wstrheader, info.c_str ());      wstrheader += info.length () + 1;
 	wcscpy (wstrheader, infoTitle.c_str ());
+	wstrheader += infoTitle.length () + 1;
+	memcpy ((BYTE *)wstrheader, pNidRaw, cbSize);
 	return ptid;
 }
 void DestroyCommonNotifyData (PSTRAYICONDATA lpData) { if (lpData) free (lpData); }
@@ -168,7 +141,7 @@ void DebugOutputNotifyDataInfo (PSTRAYICONDATA lpData)
 		return;
 	}
 
-	// »ù±¾´óÐ¡Ð£Ñé£¬·ÀÖ¹Ô½½ç
+	// åŸºæœ¬å¤§å°æ ¡éªŒï¼Œé˜²æ­¢è¶Šç•Œ
 	if (lpData->dwSize < offsetof (STRAYICONDATA, bBuffer) + 4)
 	{
 		DebugOutputString (L"[NotifyData] <invalid size>");
@@ -178,7 +151,7 @@ void DebugOutputNotifyDataInfo (PSTRAYICONDATA lpData)
 	const BYTE *p = (const BYTE *)&lpData->bBuffer;
 	const BYTE *pEnd = (const BYTE *)lpData + lpData->dwSize;
 
-	// ¸¨Öú£ºÈ·±£Ê£Óà×Ö½Ú×ã¹»
+	// è¾…åŠ©ï¼šç¡®ä¿å‰©ä½™å­—èŠ‚è¶³å¤Ÿ
 	auto ensure = [&] (size_t need) -> bool {
 		return (size_t)(pEnd - p) >= need;
 	};
@@ -222,15 +195,15 @@ void DebugOutputNotifyDataInfo (PSTRAYICONDATA lpData)
 	GUID guidItem = *(const GUID *)p;
 	p += sizeof (GUID);
 
-	// ---- ×Ö·û´®ÇøÓò ----
-	// °²È«¶ÁÈ¡ÒÔ null ½áÎ²µÄ¿í×Ö·û´®£¬²¢·µ»Ø¶ÁÈ¡ºóµÄÖ¸Õë
+	// ---- å­—ç¬¦ä¸²åŒºåŸŸ ----
+	// å®‰å…¨è¯»å–ä»¥ null ç»“å°¾çš„å®½å­—ç¬¦ä¸²ï¼Œå¹¶è¿”å›žè¯»å–åŽçš„æŒ‡é’ˆ
 	auto readWStr = [&] (LPCWSTR &outStr) -> bool {
 		if ((size_t)(pEnd - p) < sizeof (WCHAR)) return false;
 		const WCHAR *start = (const WCHAR *)p;
 		const WCHAR *end = (const WCHAR *)pEnd;
 		const WCHAR *q = start;
 		while (q < end && *q != L'\0') ++ q;
-		if (q >= end) return false; // Î´ÕÒµ½½áÎ²
+		if (q >= end) return false; // æœªæ‰¾åˆ°ç»“å°¾
 		outStr = start;
 		p = (const BYTE *)(q + 1);
 		return true;
@@ -243,7 +216,7 @@ void DebugOutputNotifyDataInfo (PSTRAYICONDATA lpData)
 	if (!readWStr (szInfo)) { DebugOutputString (L"[NotifyData] <truncated info>"); return; }
 	if (!readWStr (szInfoTitle)) { DebugOutputString (L"[NotifyData] <truncated infoTitle>"); return; }
 
-	// ---- Êä³ö ----
+	// ---- è¾“å‡º ----
 	WCHAR buf [2048] = { 0 };
 	swprintf_s (buf, _countof (buf),
 		L"[NotifyData] "
@@ -305,34 +278,31 @@ LRESULT CALLBACK SubclassWndProc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 {
 	if (hwnd == g_hWndTray && msg == WM_COPYDATA)
 	{
-		switch (msg)
+		const COPYDATASTRUCT *cds = reinterpret_cast <const COPYDATASTRUCT *> (lParam);
+		if (cds && cds->dwData == 1 && cds->lpData && cds->cbData >= sizeof (DWORD) * 2)
 		{
-			case WM_COPYDATA:
+			const BYTE *base = (const BYTE *)cds->lpData;
+			const DWORD signature = *(const DWORD *)base;
+			if (signature == NOTIFY_SIGNATURE)
 			{
-				auto cds = reinterpret_cast <COPYDATASTRUCT *> (lParam);
-				if (cds && cds->dwData == 1) // dwData == 1 ±íÊ¾ÊÇ Shell_NotifyIcon µÄÊý¾Ý
+				const DWORD dwMessage = *(const DWORD *)(base + sizeof (DWORD));
+				const BYTE *pNid = base + sizeof (DWORD) * 2;
+				if (cds->cbData - sizeof (DWORD) * 2 >= sizeof (DWORD))
 				{
-					auto base = (BYTE *)cds->lpData;
-					auto signature = *(DWORD *)base;
-					if (signature != 0x34753423) break;
-					auto dwMessage = *(DWORD *)(base + 0x04);
+					const DWORD cbSize = *(const DWORD *)pNid;
+					if (IsCanonicalNotifyIconDataSize (cbSize) && cbSize <= cds->cbData - sizeof (DWORD) * 2)
 					{
-						const BYTE *pNid = base + 0x08;
-						DWORD cbSize = *(const DWORD *)pNid;   // cbSize Ê¼ÖÕÔÚÆ«ÒÆ 0£¬°²È«
-						//DebugOutputBytes (pNid, cbSize);
-						const bool is64 = IsNotifyIconData64 (cbSize);
-						const size_t uFlagsOff = is64 ? 20 : 12;
-						UINT uFlags = *(const UINT *)(pNid + uFlagsOff);
-						if (!(uFlags & NIF_INFO)) break;
-						auto data = BuildCommonNotifyData (dwMessage, pNid, cbSize);
-						//DebugOutputNotifyDataInfo (data);
-						if (data) SendPipeData (data, data->dwSize);
-						DestroyCommonNotifyData (data);
-						*(UINT *)(pNid + uFlagsOff) &= ~NIF_INFO;
+						const UINT uFlags = ReadNotifyField <UINT> (pNid, OFF_NOTIFY_FLAGS, cbSize);
+						if (uFlags & NIF_INFO)
+						{
+							PSTRAYICONDATA data = BuildCommonNotifyData (dwMessage, pNid, cbSize);
+							if (data) SendPipeData (data, data->dwSize);
+							DestroyCommonNotifyData (data);
+							*(UINT *)((BYTE *)pNid + OFF_NOTIFY_FLAGS) &= ~NIF_INFO;
+						}
 					}
 				}
 			}
-			break;
 		}
 	}
 	return DefSubclassProc (hwnd, msg, wParam, lParam);
@@ -434,9 +404,11 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 	switch (ul_reason_for_call)
 	{
 	case DLL_PROCESS_ATTACH:
-	case DLL_THREAD_ATTACH:
-	case DLL_THREAD_DETACH:
+		DisableThreadLibraryCalls (hModule);
+		PipeWriterInitialize ();
+		break;
 	case DLL_PROCESS_DETACH:
+		PipeWriterShutdown (lpReserved != NULL);
 		break;
 	}
 	return TRUE;
