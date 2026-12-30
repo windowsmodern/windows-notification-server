@@ -36,20 +36,20 @@ jobs:
           - arch: x86
             platform: Win32
             folder: x86
-            toolset: v140_xp
-            sdk: ""
+            toolset: v143
+            sdk: auto
             machine: "014C"
           - arch: x64
             platform: x64
             folder: x64
-            toolset: v140_xp
-            sdk: ""
+            toolset: v143
+            sdk: auto
             machine: "8664"
           - arch: ARM
             platform: ARM
             folder: ARM
-            toolset: v140
-            sdk: ""
+            toolset: v142
+            sdk: auto
             machine: "01C4"
           - arch: ARM64
             platform: ARM64
