@@ -280,7 +280,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $root | Out-Null
           $archive = Join-Path $env:GITHUB_WORKSPACE "_toolchains\ia64-vs2010-toolchain.7z"
           $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($hash -ne "3a07cf1cdcf0569bd22880a3ad03671af85ef09e0341fe557b439a63251656d1") { throw "IA64 toolchain checksum mismatch: $hash" }
+          if ($hash -ne "bb1dbcffd6815b73f6ffe83f01b02ddd8cbcd34d175c9d1552c8b0fea4f57a46") { throw "IA64 toolchain checksum mismatch: $hash" }
           $sevenZip = "C:\Program Files\7-Zip\7z.exe"
           if (-not (Test-Path $sevenZip)) { throw "7-Zip not found at $sevenZip" }
           & $sevenZip x -y "-o$root" $archive
