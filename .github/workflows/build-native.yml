@@ -27,31 +27,35 @@ concurrency:
 jobs:
   build-hosted:
     name: ${{ matrix.arch }} Release
-    runs-on: windows-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x86
+            runner: windows-latest
             platform: Win32
             folder: x86
             toolset: v143
             sdk: auto
             machine: "014C"
           - arch: x64
+            runner: windows-latest
             platform: x64
             folder: x64
             toolset: v143
             sdk: auto
             machine: "8664"
           - arch: ARM
+            runner: windows-2022
             platform: ARM
             folder: ARM
             toolset: v142
             sdk: auto
             machine: "01C4"
           - arch: ARM64
+            runner: windows-latest
             platform: ARM64
             folder: ARM64
             toolset: v143
