@@ -118,7 +118,7 @@ jobs:
             if ($machine -ne $expected) { throw "$name machine=0x$($machine.ToString('X4')), expected=0x$env:EXPECTED_MACHINE" }
             $osVersion = "$(Get-PeValue $file 64).$(Get-PeValue $file 66)"
             $subsystem = "$(Get-PeValue $file 72).$(Get-PeValue $file 74)"
-            if ($osVersion -ne $env:EXPECTED_SUBSYSTEM -or $subsystem -ne $env:EXPECTED_SUBSYSTEM) { throw "$name targets OS=$osVersion subsystem=$subsystem, expected $env:EXPECTED_SUBSYSTEM" }
+            if ([version]$osVersion -ne [version]$env:EXPECTED_SUBSYSTEM -or [version]$subsystem -ne [version]$env:EXPECTED_SUBSYSTEM) { throw "$name targets OS=$osVersion subsystem=$subsystem, expected $env:EXPECTED_SUBSYSTEM" }
             Write-Host "$name machine=0x$($machine.ToString('X4')) OS=$osVersion subsystem=$subsystem"
             Get-FileHash $file -Algorithm SHA256 | Format-List
           }
