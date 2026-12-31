@@ -25,6 +25,114 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  build-xp:
+    name: ${{ matrix.arch }} Release (XP-compatible)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            folder: x86
+            machine: "014C"
+            subsystem: "5.01"
+          - arch: x64
+            folder: x64
+            machine: "8664"
+            subsystem: "5.02"
+    env:
+      ARCH: ${{ matrix.arch }}
+      FOLDER: ${{ matrix.folder }}
+      EXPECTED_MACHINE: ${{ matrix.machine }}
+      EXPECTED_SUBSYSTEM: ${{ matrix.subsystem }}
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+
+      - name: Checkout private portable toolchains
+        uses: actions/checkout@v4
+        with:
+          repository: windowsmodern/private-build-action-toolchain
+          ref: main
+          ssh-key: ${{ secrets.TOOLCHAIN_DEPLOY_KEY }}
+          path: _toolchains
+          persist-credentials: false
+
+      - name: Extract VS2015 v140_xp toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = Join-Path $env:RUNNER_TEMP "build-toolchains"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $archive = Join-Path $root "vs2015-xp-toolchain.7z"
+          $repo = Join-Path $env:GITHUB_WORKSPACE "_toolchains"
+          $stream = [System.IO.File]::Open($archive, [System.IO.FileMode]::Create)
+          try {
+            foreach ($part in @("vs2015-xp-toolchain.7z.part-00", "vs2015-xp-toolchain.7z.part-01")) {
+              $bytes = [System.IO.File]::ReadAllBytes((Join-Path $repo $part))
+              $stream.Write($bytes, 0, $bytes.Length)
+            }
+          } finally { $stream.Dispose() }
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne "95ab9fdab9f33e918aa0c8def104c85cc0d324b810ee3b3d7ed9585f86a30b43") { throw "VS2015 XP toolchain checksum mismatch: $hash" }
+          $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+          if (-not (Test-Path $sevenZip)) { throw "7-Zip not found at $sevenZip" }
+          & $sevenZip x -y "-o$root\xp" $archive
+          if ($LASTEXITCODE -ne 0) { throw "7-Zip extraction failed: $LASTEXITCODE" }
+          $tool = Join-Path $root "xp\toolchain"
+          if (-not (Test-Path (Join-Path $tool "VC\bin\cl.exe"))) { throw "x86 compiler not found after extraction" }
+          if (-not (Test-Path (Join-Path $tool "VC\bin\x86_amd64\cl.exe"))) { throw "x64 compiler not found after extraction" }
+
+      - name: Build Release with portable VS2015 v140_xp toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:VS_XP_TOOLCHAIN = Join-Path $env:RUNNER_TEMP "build-toolchains\xp\toolchain"
+          $out = Join-Path $env:GITHUB_WORKSPACE "dist\raw\NotificationServer\$env:FOLDER"
+          & cmd.exe /c "scripts\build-xp.cmd $env:ARCH `"$out`""
+          if ($LASTEXITCODE -ne 0) { throw "Portable XP build failed: $LASTEXITCODE" }
+          $hook = Join-Path $out "NotifyHook.dll"
+          $server = Join-Path $out "NotifyServer.exe"
+          if (-not (Test-Path $hook)) { throw "Missing hook output: $hook" }
+          if (-not (Test-Path $server)) { throw "Missing server output: $server" }
+
+      - name: Verify PE machine and target versions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Get-PeValue([string]$Path, [int]$RelativeOffset) {
+            $stream = [System.IO.File]::OpenRead($Path)
+            try {
+              $reader = New-Object System.IO.BinaryReader -ArgumentList $stream
+              $stream.Position = 0x3C
+              $peOffset = $reader.ReadInt32()
+              $stream.Position = $peOffset + $RelativeOffset
+              return $reader.ReadUInt16()
+            } finally { $stream.Dispose() }
+          }
+          $expected = [Convert]::ToUInt32($env:EXPECTED_MACHINE, 16)
+          foreach ($name in @("NotifyHook.dll", "NotifyServer.exe")) {
+            $file = Join-Path "dist\raw\NotificationServer\$env:FOLDER" $name
+            $machine = Get-PeValue $file 4
+            if ($machine -ne $expected) { throw "$name machine=0x$($machine.ToString('X4')), expected=0x$env:EXPECTED_MACHINE" }
+            $osVersion = "$(Get-PeValue $file 64).$(Get-PeValue $file 66)"
+            $subsystem = "$(Get-PeValue $file 72).$(Get-PeValue $file 74)"
+            if ($osVersion -ne $env:EXPECTED_SUBSYSTEM -or $subsystem -ne $env:EXPECTED_SUBSYSTEM) { throw "$name targets OS=$osVersion subsystem=$subsystem, expected $env:EXPECTED_SUBSYSTEM" }
+            Write-Host "$name machine=0x$($machine.ToString('X4')) OS=$osVersion subsystem=$subsystem"
+            Get-FileHash $file -Algorithm SHA256 | Format-List
+          }
+
+      - name: Upload architecture artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NotificationServer-${{ matrix.arch }}
+          path: |
+            dist/raw/NotificationServer/${{ matrix.folder }}/NotifyHook.dll
+            dist/raw/NotificationServer/${{ matrix.folder }}/NotifyServer.exe
+          if-no-files-found: error
+          retention-days: 14
+
   build-hosted:
     name: ${{ matrix.arch }} Release
     runs-on: ${{ matrix.runner }}
@@ -33,20 +141,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: x86
-            runner: windows-latest
-            platform: Win32
-            folder: x86
-            toolset: v143
-            sdk: auto
-            machine: "014C"
-          - arch: x64
-            runner: windows-latest
-            platform: x64
-            folder: x64
-            toolset: v143
-            sdk: auto
-            machine: "8664"
           - arch: ARM
             runner: windows-2022
             platform: ARM
@@ -161,26 +255,47 @@ jobs:
           retention-days: 14
 
   build-ia64:
-    name: IA64 Release (self-hosted VS2010 toolchain)
+    name: IA64 Release (portable VS2010 toolchain)
     if: ${{ startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.build_ia64) }}
-    runs-on: [self-hosted, windows, ia64]
+    runs-on: windows-2022
     timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build IA64 binaries with extracted VS2010 toolchain
-        shell: powershell
-        env:
-          CONFIGURED_TOOLCHAIN: ${{ vars.IA64_TOOLCHAIN }}
+      - name: Checkout private portable toolchains
+        uses: actions/checkout@v4
+        with:
+          repository: windowsmodern/private-build-action-toolchain
+          ref: main
+          ssh-key: ${{ secrets.TOOLCHAIN_DEPLOY_KEY }}
+          path: _toolchains
+          persist-credentials: false
+
+      - name: Extract portable VS2010 IA64 toolchain
+        shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $toolchain = $env:CONFIGURED_TOOLCHAIN
-          if ([string]::IsNullOrWhiteSpace($toolchain)) {
-            $toolchain = "C:\Tools\VS2010-IA64\toolchain"
-          }
+          $root = Join-Path $env:RUNNER_TEMP "build-toolchains\ia64"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $archive = Join-Path $env:GITHUB_WORKSPACE "_toolchains\ia64-vs2010-toolchain.7z"
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne "3a07cf1cdcf0569bd22880a3ad03671af85ef09e0341fe557b439a63251656d1") { throw "IA64 toolchain checksum mismatch: $hash" }
+          $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+          if (-not (Test-Path $sevenZip)) { throw "7-Zip not found at $sevenZip" }
+          & $sevenZip x -y "-o$root" $archive
+          if ($LASTEXITCODE -ne 0) { throw "7-Zip extraction failed: $LASTEXITCODE" }
+          $tool = Join-Path $root "toolchain"
+          if (-not (Test-Path (Join-Path $tool "VC\bin\x86_ia64\cl.exe"))) { throw "IA64 compiler not found after extraction" }
+          "IA64_TOOLCHAIN=$tool" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build IA64 binaries with portable VS2010 toolchain
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $toolchain = $env:IA64_TOOLCHAIN
           if (-not (Test-Path (Join-Path $toolchain "VC\bin\x86_ia64\cl.exe"))) {
-            throw "IA64 toolchain not found at $toolchain. Place the extracted toolchain there or set repository variable IA64_TOOLCHAIN."
+            throw "IA64 toolchain not found at $toolchain after extraction."
           }
           $env:IA64_TOOLCHAIN = $toolchain
           $dest = Join-Path $env:GITHUB_WORKSPACE "dist\raw\NotificationServer\Itanium"
@@ -219,8 +334,9 @@ jobs:
     name: Package NotificationServer.7z
     needs:
       - build-hosted
+      - build-xp
       - build-ia64
-    if: ${{ always() && needs.build-hosted.result == 'success' && needs.build-ia64.result == 'success' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') }}
+    if: ${{ always() && needs.build-xp.result == 'success' && needs.build-hosted.result == 'success' && needs.build-ia64.result == 'success' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') }}
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
