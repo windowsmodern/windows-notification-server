@@ -170,7 +170,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Build IA64 binaries with extracted VS2010 toolchain
-        shell: pwsh
+        shell: powershell
         env:
           CONFIGURED_TOOLCHAIN: ${{ vars.IA64_TOOLCHAIN }}
         run: |
