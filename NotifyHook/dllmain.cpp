@@ -18,6 +18,7 @@
 // GDI+ renders a fallback HICON (including its mask) to a process-independent PNG.
 // PSAPI resolves the sending process executable so its original multi-resolution icon can be cached.
 #pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "psapi.lib")
 // PSAPI header conflicts with the precompiled GDI+ headers in this XP toolchain; declare the one import used.
