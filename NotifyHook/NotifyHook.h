@@ -43,7 +43,11 @@ typedef struct _STRAYICONDATA
 	hIcon | dwState | dwStateMask | 
 	uTimeout | uVersion | dwInfoFlags | guidItem |
 	szTip | szInfo | szInfoTitle | bytesNotifyIconData
-	bytesNotifyIconData 为紧跟在 szInfoTitle 终止符之后的原始字节（长度为 dwSize 减去此前全部字段），内容为 Shell32 传入的规范化内部对象。
+	bytesNotifyIconData 为紧跟在 szInfoTitle 终止符之后的原始字节，内容为 Shell32 传入的规范化内部对象（hook 观察到的 Unicode 布局，不是调用方原始 A/W 结构）。
+	图标扩展紧跟在规范化对象之后：[DWORD magic=0x31494253 "SBI1"][DWORD payloadLength][payload bytes]，可能不存在或为两种格式之一：
+	- bNone == 'C'：payload 是发送方应用的原始多尺寸 ICO（RT_GROUP_ICON/RT_ICON，优先）。仅当它的某一帧与缓存的托盘 HICON（同一 hWnd+uID 的 NIF_ICON）渲染结果一致时才缓存。
+	- bNone == 'I'：payload 是由单个 HICON 渲染的 PNG（回退）。优先渲染缓存的托盘 HICON；仅缓存不可用时才回退 NIIF_USER 的 hBalloonIcon/hIcon 或标准系统图标。
+	未附加图标时 bNone 为 'T'。托管侧应优先使用 ICO，再使用 PNG。
 	uTimeout 与 uVersion 共用原始联合字段：仅 NIM_SETVERSION 时将原值写入 uVersion，其余消息写入 uTimeout。
 	*/
 	BYTE bBuffer [4];

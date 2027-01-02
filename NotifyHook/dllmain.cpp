@@ -12,6 +12,16 @@
 #include "shlapin.h"
 #include "debug.h"
 #include "debugni.h"
+#include <objbase.h>
+#include <gdiplus.h>
+#include <vector>
+// GDI+ renders a fallback HICON (including its mask) to a process-independent PNG.
+// PSAPI resolves the sending process executable so its original multi-resolution icon can be cached.
+#pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "psapi.lib")
+// PSAPI header conflicts with the precompiled GDI+ headers in this XP toolchain; declare the one import used.
+extern "C" __declspec (dllimport) DWORD WINAPI GetModuleFileNameExW (HANDLE hProcess, HMODULE hModule, LPWSTR lpFilename, DWORD nSize);
 
 #define UNREG_SUBCLASSMSGSTR L"SidebarNotificationProcessSubClass"
 
@@ -48,6 +58,27 @@ namespace
 	const size_t MAX_NOTIFY_TIP_CHARS = 128;
 	const size_t MAX_NOTIFY_INFO_CHARS = 256;
 	const size_t MAX_NOTIFY_TITLE_CHARS = 64;
+	// Optional icon extension appended after the normalized object. It carries rendered pixels
+	// only: HICON values are process-local and must never be treated as cross-process handles.
+	const size_t OFF_NOTIFY_HBALLOON_ICON_V4 = 0x3B8;
+	const BYTE NOTIFY_PAYLOAD_ICON_PNG = 'I';
+	const BYTE NOTIFY_PAYLOAD_ICON_ICO = 'C';
+	const DWORD NOTIFY_ICON_PAYLOAD_MAGIC = 0x31494253; // "SBI1"
+	const size_t MAX_NOTIFY_ICON_PNG_SIZE = 256 * 1024;
+	const size_t MAX_NOTIFY_ICON_PAYLOAD_SIZE = 512 * 1024;
+	// Tray icons registered by NIF_ICON calls, keyed like the Shell keys a tray icon (hWnd + uID).
+	// The HICON is observed in the tray process and only rendered to PNG when a balloon arrives.
+	const size_t MAX_TRAY_ICON_CACHE_ENTRIES = 128;
+	struct TRAY_ICON_CACHE_ENTRY
+	{
+		HWND hWnd;
+		UINT uID;
+		HICON hIcon;
+		std::vector <BYTE> icoData;
+		std::vector <BYTE> pngData;
+		bool payloadResolved;
+	};
+	std::vector <TRAY_ICON_CACHE_ENTRY> g_trayIcons;
 }
 bool IsCanonicalNotifyIconDataSize (DWORD cbSize)
 {
@@ -73,6 +104,301 @@ static std::wstring ReadNotifyWString (const BYTE *pData, size_t offset, size_t 
 	if (len > 0) out.assign (p, len);
 	return out;
 }
+// Remembers the persistent tray icon while the application adds, updates, or deletes it.
+// A WinForms NotifyIcon sets this icon through NIM_ADD/NIM_MODIFY (NIF_ICON), then sends a
+// separate balloon call whose own hIcon/hBalloonIcon members are zero.
+static void RememberTrayIcon (DWORD dwMessage, const BYTE *pNidRaw, DWORD cbSize)
+{
+	if (dwMessage != NIM_ADD && dwMessage != NIM_MODIFY && dwMessage != NIM_DELETE) return;
+	const UINT hWndValue = ReadNotifyField <UINT> (pNidRaw, OFF_NOTIFY_HWND, cbSize);
+	const UINT uID = ReadNotifyField <UINT> (pNidRaw, OFF_NOTIFY_UID, cbSize);
+	const HWND hWnd = (HWND)(UINT_PTR)hWndValue;
+	if (dwMessage == NIM_DELETE)
+	{
+		for (size_t i = 0; i < g_trayIcons.size ();)
+		{
+			if (g_trayIcons [i].hWnd == hWnd && g_trayIcons [i].uID == uID) g_trayIcons.erase (g_trayIcons.begin () + i);
+			else ++ i;
+		}
+		return;
+	}
+	const UINT uFlags = ReadNotifyField <UINT> (pNidRaw, OFF_NOTIFY_FLAGS, cbSize);
+	if (!(uFlags & NIF_ICON)) return;
+	const UINT hIconValue = ReadNotifyField <UINT> (pNidRaw, OFF_NOTIFY_HICON, cbSize);
+	if (!hIconValue) return;
+	const HICON hIcon = (HICON)(UINT_PTR)hIconValue;
+	for (size_t i = 0; i < g_trayIcons.size (); ++ i)
+	{
+		if (g_trayIcons [i].hWnd == hWnd && g_trayIcons [i].uID == uID)
+		{
+			if (g_trayIcons [i].hIcon != hIcon)
+			{
+				g_trayIcons [i].hIcon = hIcon;
+				g_trayIcons [i].icoData.clear ();
+				g_trayIcons [i].pngData.clear ();
+				g_trayIcons [i].payloadResolved = false;
+			}
+			return;
+		}
+	}
+	if (g_trayIcons.size () >= MAX_TRAY_ICON_CACHE_ENTRIES) g_trayIcons.erase (g_trayIcons.begin ());
+	TRAY_ICON_CACHE_ENTRY entry = { hWnd, uID, hIcon, std::vector <BYTE> (), std::vector <BYTE> (), false };
+	g_trayIcons.push_back (entry);
+}
+
+static TRAY_ICON_CACHE_ENTRY *FindTrayIcon (HWND hWnd, UINT uID)
+{
+	for (size_t i = g_trayIcons.size (); i > 0; -- i)
+	{
+		TRAY_ICON_CACHE_ENTRY &entry = g_trayIcons [i - 1];
+		if (entry.hWnd == hWnd && entry.uID == uID) return &entry;
+	}
+	return nullptr;
+}
+
+// Converts one HICON to a PNG using GDI+. GetIconInfo validates the handle first; a foreign
+// or invalid handle simply yields no payload so callers can use a standard icon instead.
+static bool EncodeNotifyIconToPng (HICON hIcon, std::vector <BYTE> &png)
+{
+	png.clear ();
+	if (!hIcon) return false;
+	ICONINFO iconInfo = {};
+	if (!GetIconInfo (hIcon, &iconInfo)) return false;
+	if (iconInfo.hbmColor) DeleteObject (iconInfo.hbmColor);
+	if (iconInfo.hbmMask) DeleteObject (iconInfo.hbmMask);
+
+	Gdiplus::GdiplusStartupInput startupInput;
+	ULONG_PTR startupToken = 0;
+	if (Gdiplus::GdiplusStartup (&startupToken, &startupInput, nullptr) != Gdiplus::Ok) return false;
+	bool ok = false;
+	Gdiplus::Bitmap *bitmap = nullptr;
+	IStream *stream = nullptr;
+	if (SUCCEEDED (CreateStreamOnHGlobal (nullptr, TRUE, &stream)) && stream)
+	{
+		bitmap = Gdiplus::Bitmap::FromHICON (hIcon);
+		if (bitmap && bitmap->GetLastStatus () == Gdiplus::Ok)
+		{
+			static const CLSID pngEncoder = { 0x557cf406, 0x1a04, 0x11d3, { 0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e } };
+			if (bitmap->Save (stream, &pngEncoder, nullptr) == Gdiplus::Ok)
+			{
+				STATSTG stat = {};
+				if (SUCCEEDED (stream->Stat (&stat, STATFLAG_NONAME)) && stat.cbSize.HighPart == 0 &&
+					stat.cbSize.LowPart > 0 && stat.cbSize.LowPart <= MAX_NOTIFY_ICON_PNG_SIZE)
+				{
+					HGLOBAL hGlobal = nullptr;
+					if (SUCCEEDED (GetHGlobalFromStream (stream, &hGlobal)) && hGlobal)
+					{
+						const void *pData = GlobalLock (hGlobal);
+						if (pData)
+						{
+							png.assign ((const BYTE *)pData, (const BYTE *)pData + stat.cbSize.LowPart);
+							ok = true;
+							GlobalUnlock (hGlobal);
+						}
+					}
+				}
+			}
+		}
+	}
+	if (bitmap) delete bitmap;
+	if (stream) stream->Release ();
+	Gdiplus::GdiplusShutdown (startupToken);
+	return ok;
+}
+
+// ---- Original multi-resolution ICO extraction -------------------------------------------------
+// An HICON is already reduced to one image. To keep the application's original icon intact, read
+// the RT_GROUP_ICON/RT_ICON resources from the sending process executable and accept the group only
+// when one of its frames renders pixel-for-pixel like the tray HICON. If it does not match, the caller
+// falls back to rendering that HICON as PNG.
+static WORD ReadLittleUInt16 (const BYTE *p) { WORD v = 0; memcpy (&v, p, sizeof (v)); return v; }
+static DWORD ReadLittleUInt32 (const BYTE *p) { DWORD v = 0; memcpy (&v, p, sizeof (v)); return v; }
+static DWORD ReadBigUInt32 (const BYTE *p) { return ((DWORD)p [0] << 24) | ((DWORD)p [1] << 16) | ((DWORD)p [2] << 8) | (DWORD)p [3]; }
+
+static BOOL CALLBACK CollectNumericIconGroups (HMODULE, LPCWSTR, LPWSTR lpName, LONG_PTR lParam)
+{
+	if (IS_INTRESOURCE (lpName)) reinterpret_cast <std::vector <WORD> *> (lParam)->push_back ((WORD)(UINT_PTR)lpName);
+	return TRUE;
+}
+
+static LPCWSTR IconResourceName (WORD id) { return reinterpret_cast <LPCWSTR> ((UINT_PTR)id); }
+
+static bool BuildIcoFromGroup (HMODULE module, WORD groupId, std::vector <BYTE> &ico)
+{
+	HRSRC groupResource = FindResourceW (module, IconResourceName (groupId), RT_GROUP_ICON);
+	if (!groupResource) return false;
+	DWORD groupSize = SizeofResource (module, groupResource);
+	const BYTE *group = (const BYTE *)LockResource (LoadResource (module, groupResource));
+	if (!group || groupSize < 6) return false;
+	const WORD count = ReadLittleUInt16 (group + 4);
+	if (count == 0 || groupSize < 6 + (DWORD)count * 14) return false;
+	if (6 + (size_t)count * 16 > MAX_NOTIFY_ICON_PAYLOAD_SIZE) return false;
+
+	struct IcoPart
+	{
+		BYTE width, height, colors, reserved;
+		WORD planes, bits;
+		DWORD size;
+		const BYTE *data;
+	};
+	std::vector <IcoPart> parts;
+	size_t total = 6 + (size_t)count * 16;
+	for (WORD i = 0; i < count; ++ i)
+	{
+		const BYTE *entry = group + 6 + (size_t)i * 14;
+		IcoPart part = {};
+		part.width = entry [0]; part.height = entry [1]; part.colors = entry [2]; part.reserved = entry [3];
+		part.planes = ReadLittleUInt16 (entry + 4); part.bits = ReadLittleUInt16 (entry + 6);
+		const WORD iconId = ReadLittleUInt16 (entry + 12);
+		HRSRC iconResource = FindResourceW (module, IconResourceName (iconId), RT_ICON);
+		if (!iconResource) return false;
+		part.size = SizeofResource (module, iconResource);
+		part.data = (const BYTE *)LockResource (LoadResource (module, iconResource));
+		if (!part.data || part.size == 0 || total + part.size > MAX_NOTIFY_ICON_PAYLOAD_SIZE) return false;
+		total += part.size;
+		parts.push_back (part);
+	}
+
+	ico.assign (total, 0);
+	ico [2] = 1; ico [4] = (BYTE)(count & 0xFF); ico [5] = (BYTE)(count >> 8);
+	size_t offset = 6 + (size_t)count * 16;
+	for (WORD i = 0; i < count; ++ i)
+	{
+		BYTE *entry = &ico [6 + (size_t)i * 16];
+		const IcoPart &part = parts [i];
+		entry [0] = part.width; entry [1] = part.height; entry [2] = part.colors; entry [3] = part.reserved;
+		memcpy (entry + 4, &part.planes, sizeof (WORD)); memcpy (entry + 6, &part.bits, sizeof (WORD));
+		memcpy (entry + 8, &part.size, sizeof (DWORD));
+		const DWORD dataOffset = (DWORD)offset;
+		memcpy (entry + 12, &dataOffset, sizeof (DWORD));
+		memcpy (&ico [offset], part.data, part.size);
+		offset += part.size;
+	}
+	return true;
+}
+
+static bool TryGetOriginalIconFromProcess (HWND ownerWindow, HICON trayIcon, std::vector <BYTE> &ico)
+{
+	ico.clear ();
+	if (!ownerWindow) return false;
+	// When a usable tray HICON is available, it selects the matching exe icon group by pixels.
+	// On Windows XP the hook may not observe the earlier NIM_ADD/NIF_ICON at all, or the sender HICON
+	// may not be usable here. In that case fall back to the executable's primary icon group.
+	bool haveReference = false;
+	DWORD wantedWidth = 0, wantedHeight = 0;
+	std::vector <BYTE> referencePng;
+	if (trayIcon && EncodeNotifyIconToPng (trayIcon, referencePng) && referencePng.size () >= 24 &&
+		referencePng [0] == 0x89 && referencePng [1] == 0x50 && referencePng [2] == 0x4E && referencePng [3] == 0x47)
+	{
+		wantedWidth = ReadBigUInt32 (&referencePng [16]);
+		wantedHeight = ReadBigUInt32 (&referencePng [20]);
+		haveReference = wantedWidth > 0 && wantedWidth <= 256 && wantedHeight > 0 && wantedHeight <= 256;
+	}
+
+	DWORD processId = 0;
+	GetWindowThreadProcessId (ownerWindow, &processId);
+	if (!processId) return false;
+	HANDLE process = OpenProcess (PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, processId);
+	if (!process) return false;
+	WCHAR path [1024] = {};
+	DWORD pathLength = GetModuleFileNameExW (process, nullptr, path, _countof (path));
+	CloseHandle (process);
+	if (pathLength == 0 || pathLength >= _countof (path)) return false;
+
+	HMODULE module = LoadLibraryExW (path, nullptr, LOAD_LIBRARY_AS_DATAFILE);
+	if (!module) return false;
+	bool found = false;
+	std::vector <WORD> groups;
+	EnumResourceNamesW (module, RT_GROUP_ICON, CollectNumericIconGroups, (LONG_PTR)&groups);
+	for (size_t i = 1; i < groups.size (); ++ i)
+	{
+		WORD value = groups [i];
+		size_t j = i;
+		while (j > 0 && groups [j - 1] > value) { groups [j] = groups [j - 1]; -- j; }
+		groups [j] = value;
+	}
+	if (!haveReference)
+	{
+		// Prefer the conventional application icon resource ID, otherwise use the lowest icon group.
+		for (size_t i = 0; i < groups.size (); ++ i)
+		{
+			if (groups [i] == 32512) { WORD v = groups [i]; groups.erase (groups.begin () + i); groups.insert (groups.begin (), v); break; }
+		}
+	}
+	for (size_t g = 0; g < groups.size () && !found; ++ g)
+	{
+		HRSRC groupResource = FindResourceW (module, IconResourceName (groups [g]), RT_GROUP_ICON);
+		if (!groupResource) continue;
+		DWORD groupSize = SizeofResource (module, groupResource);
+		const BYTE *group = (const BYTE *)LockResource (LoadResource (module, groupResource));
+		if (!group || groupSize < 6) continue;
+		const WORD count = ReadLittleUInt16 (group + 4);
+		if (count == 0 || groupSize < 6 + (DWORD)count * 14) continue;
+		bool groupMatches = !haveReference;
+		for (WORD i = 0; i < count && !groupMatches; ++ i)
+		{
+			const BYTE *entry = group + 6 + (size_t)i * 14;
+			const DWORD frameWidth = entry [0] == 0 ? 256 : entry [0];
+			const DWORD frameHeight = entry [1] == 0 ? 256 : entry [1];
+			if (frameWidth != wantedWidth || frameHeight != wantedHeight) continue;
+			const WORD iconId = ReadLittleUInt16 (entry + 12);
+			HRSRC iconResource = FindResourceW (module, IconResourceName (iconId), RT_ICON);
+			if (!iconResource) continue;
+			DWORD iconSize = SizeofResource (module, iconResource);
+			void *iconData = LockResource (LoadResource (module, iconResource));
+			if (!iconData || iconSize == 0) continue;
+			HICON candidate = CreateIconFromResourceEx ((PBYTE)iconData, iconSize, TRUE, 0x00030000, (int)wantedWidth, (int)wantedHeight, LR_DEFAULTCOLOR);
+			if (!candidate) continue;
+			std::vector <BYTE> candidatePng;
+			const bool same = EncodeNotifyIconToPng (candidate, candidatePng) && candidatePng == referencePng;
+			DestroyIcon (candidate);
+			if (same) groupMatches = true;
+		}
+		if (groupMatches && BuildIcoFromGroup (module, groups [g], ico)) found = true;
+	}
+	FreeLibrary (module);
+	if (!found) ico.clear ();
+	return found;
+}
+
+// Native-style fallback icons used only when no usable tray icon is cached or its rendering fails:
+// NIIF_INFO/WARNING/ERROR use stock glyphs; NIIF_USER uses hBalloonIcon (V4) or legacy hIcon.
+static bool TryEncodeNotifyIconPng (const BYTE *pNidRaw, DWORD cbSize, UINT uFlags, DWORD dwInfoFlags, HICON capturedIcon, std::vector <BYTE> &png)
+{
+	png.clear ();
+	if (!(uFlags & NIF_INFO)) return false;
+	const DWORD infoType = dwInfoFlags & 0x0F;
+	if (infoType == NIIF_NONE) return false;
+
+	HICON preferred = nullptr;
+	HICON fallback = nullptr;
+	if (infoType == NIIF_USER)
+	{
+		// Shell32's canonical object uses the same trailing V4 field on both hook architectures.
+		// V3 (Windows XP, cbSize 0x3B8) has no hBalloonIcon member and uses hIcon directly.
+		if (cbSize >= OFF_NOTIFY_HBALLOON_ICON_V4 + sizeof (UINT))
+		{
+			const UINT hBalloonValue = ReadNotifyField <UINT> (pNidRaw, OFF_NOTIFY_HBALLOON_ICON_V4, cbSize);
+			if (hBalloonValue) preferred = (HICON)(UINT_PTR)hBalloonValue;
+		}
+		if (!preferred) preferred = capturedIcon;
+		fallback = LoadIconW (nullptr, IDI_INFORMATION);
+	}
+	else
+	{
+		switch (infoType)
+		{
+		case NIIF_INFO: preferred = LoadIconW (nullptr, IDI_INFORMATION); break;
+		case NIIF_WARNING: preferred = LoadIconW (nullptr, IDI_WARNING); break;
+		case NIIF_ERROR: preferred = LoadIconW (nullptr, IDI_ERROR); break;
+		}
+	}
+	if (preferred && EncodeNotifyIconToPng (preferred, png)) return true;
+	if (fallback && fallback != preferred && EncodeNotifyIconToPng (fallback, png)) return true;
+	return false;
+}
+
+
 // 从 WM_COPYDATA 中的规范化对象构造 STRAYICONDATA。
 PSTRAYICONDATA BuildCommonNotifyData (DWORD dwMessage, const BYTE *pNidRaw, DWORD cbSize)
 {
@@ -95,6 +421,34 @@ PSTRAYICONDATA BuildCommonNotifyData (DWORD dwMessage, const BYTE *pNidRaw, DWOR
 	const std::wstring tip = ReadNotifyWString (pNidRaw, OFF_NOTIFY_TIP, MAX_NOTIFY_TIP_CHARS, cbSize);
 	const std::wstring info = ReadNotifyWString (pNidRaw, OFF_NOTIFY_INFO, MAX_NOTIFY_INFO_CHARS, cbSize);
 	const std::wstring infoTitle = ReadNotifyWString (pNidRaw, OFF_NOTIFY_INFO_TITLE, MAX_NOTIFY_TITLE_CHARS, cbSize);
+	std::vector <BYTE> iconPayload;
+	BYTE iconPayloadKind = 0;
+	TRAY_ICON_CACHE_ENTRY *trayEntry = FindTrayIcon (hWnd, uID);
+	if (trayEntry)
+	{
+		// Resolve once per registered HICON and keep the encoded payload in the cache. ICO (all original
+		// size frames) is preferred; PNG rendered from the cached tray HICON is only the fallback.
+		if (!trayEntry->payloadResolved)
+		{
+			trayEntry->icoData.clear ();
+			trayEntry->pngData.clear ();
+			bool haveIco = TryGetOriginalIconFromProcess (hWnd, trayEntry->hIcon, trayEntry->icoData);
+			if (!haveIco) trayEntry->icoData.clear ();
+			bool havePng = !haveIco && EncodeNotifyIconToPng (trayEntry->hIcon, trayEntry->pngData);
+			if (!havePng) trayEntry->pngData.clear ();
+			trayEntry->payloadResolved = haveIco || havePng;
+		}
+		if (!trayEntry->icoData.empty ()) { iconPayload = trayEntry->icoData; iconPayloadKind = NOTIFY_PAYLOAD_ICON_ICO; }
+		else if (!trayEntry->pngData.empty ()) { iconPayload = trayEntry->pngData; iconPayloadKind = NOTIFY_PAYLOAD_ICON_PNG; }
+	}
+	else if (TryGetOriginalIconFromProcess (hWnd, nullptr, iconPayload))
+	{
+		// WinXP may not deliver a usable NIF_ICON observation before the balloon. The notification
+		// still identifies its owner window, so recover the sender executable's original icon directly.
+		iconPayloadKind = NOTIFY_PAYLOAD_ICON_ICO;
+	}
+	if (iconPayloadKind == 0 && TryEncodeNotifyIconPng (pNidRaw, cbSize, uFlags, dwInfoFlags, hIcon, iconPayload)) iconPayloadKind = NOTIFY_PAYLOAD_ICON_PNG;
+	const bool hasIconPayload = iconPayloadKind != 0;
 	size_t totallen = offsetof (STRAYICONDATA, bBuffer) +
 		sizeof (HWND) + sizeof (UINT) * 3 +
 		sizeof (HICON) + sizeof (DWORD) * 2 +
@@ -102,6 +456,7 @@ PSTRAYICONDATA BuildCommonNotifyData (DWORD dwMessage, const BYTE *pNidRaw, DWOR
 		sizeof (GUID);
 	totallen += (tip.length () + info.length () + infoTitle.length () + 3) * sizeof (WCHAR);
 	totallen += cbSize;
+	if (hasIconPayload) totallen += sizeof (DWORD) * 2 + iconPayload.size ();
 	auto ptid = (PSTRAYICONDATA)malloc (totallen);
 	if (!ptid) return nullptr;
 	ZeroMemory (ptid, totallen);
@@ -110,7 +465,7 @@ PSTRAYICONDATA BuildCommonNotifyData (DWORD dwMessage, const BYTE *pNidRaw, DWOR
 	ptid->bHWndSizeOf = sizeof (HWND);
 	ptid->bUIntSizeOf = sizeof (UINT);
 	ptid->bHIconSizeOf = sizeof (HICON);
-	ptid->bNone = 'T';
+	ptid->bNone = hasIconPayload ? iconPayloadKind : 'T';
 	ptid->dwMessage = dwMessage;
 	auto headptr = (BYTE *)&ptid->bBuffer;
 	*(HWND *)headptr = hWnd;             headptr += sizeof (HWND);
@@ -130,6 +485,16 @@ PSTRAYICONDATA BuildCommonNotifyData (DWORD dwMessage, const BYTE *pNidRaw, DWOR
 	wcscpy (wstrheader, infoTitle.c_str ());
 	wstrheader += infoTitle.length () + 1;
 	memcpy ((BYTE *)wstrheader, pNidRaw, cbSize);
+	if (hasIconPayload)
+	{
+		// Extension: [DWORD magic "SBI1"][DWORD payloadLength][ICO or PNG bytes]; bNone selects the format.
+		BYTE *tail = (BYTE *)wstrheader + cbSize;
+		const DWORD magic = NOTIFY_ICON_PAYLOAD_MAGIC;
+		const DWORD payloadLength = (DWORD)iconPayload.size ();
+		memcpy (tail, &magic, sizeof (magic));
+		memcpy (tail + sizeof (magic), &payloadLength, sizeof (payloadLength));
+		memcpy (tail + sizeof (magic) + sizeof (payloadLength), &iconPayload [0], payloadLength);
+	}
 	return ptid;
 }
 void DestroyCommonNotifyData (PSTRAYICONDATA lpData) { if (lpData) free (lpData); }
@@ -274,6 +639,7 @@ void DebugOutputBytes (const void *data, size_t size)
 	line.push_back (L'}');
 	DebugOutputString (line.c_str ());
 }
+
 LRESULT CALLBACK SubclassWndProc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR)
 {
 	if (hwnd == g_hWndTray && msg == WM_COPYDATA)
@@ -292,6 +658,7 @@ LRESULT CALLBACK SubclassWndProc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 					const DWORD cbSize = *(const DWORD *)pNid;
 					if (IsCanonicalNotifyIconDataSize (cbSize) && cbSize <= cds->cbData - sizeof (DWORD) * 2)
 					{
+						RememberTrayIcon (dwMessage, pNid, cbSize);
 						const UINT uFlags = ReadNotifyField <UINT> (pNid, OFF_NOTIFY_FLAGS, cbSize);
 						if (uFlags & NIF_INFO)
 						{
@@ -413,4 +780,3 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 	}
 	return TRUE;
 }
-
